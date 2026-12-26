@@ -1,0 +1,15 @@
+{
+  "apps": [
+    { "id": "vision", "repo": "Vision" },
+    { "id": "scriptora", "repo": "Scriptora" }
+  ],
+  "components": [
+    {
+      "id": "ffmpeg",
+      "version": "9.1",
+      "url": "https://github.com/NeePukai-Silentium/Silentium/releases/download/component-ffmpeg-9.1/ffmpeg-9.1.zip",
+      "size": 68788468,
+      "sha256": "20733ac255186d426db77148f7cec21925143364361cc90c240d819a1e3feb4e"
+    }
+  ]
+}

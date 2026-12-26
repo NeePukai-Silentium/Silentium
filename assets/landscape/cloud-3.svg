@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 84" width="200" height="84">
+<style>.light{color:#ffffff}.shade{color:#c9cbe0}</style>
+<clipPath id="body"><circle cx="52" cy="52" r="19"/><circle cx="84" cy="38" r="25"/><circle cx="114" cy="44" r="21"/><circle cx="140" cy="54" r="15"/><circle cx="164" cy="60" r="10"/><rect x="14" y="54" width="172" height="26" rx="13"/></clipPath>
+<g class="shade" fill="currentColor"><circle cx="52" cy="52" r="19"/><circle cx="84" cy="38" r="25"/><circle cx="114" cy="44" r="21"/><circle cx="140" cy="54" r="15"/><circle cx="164" cy="60" r="10"/><rect x="14" y="54" width="172" height="26" rx="13"/></g>
+<g clip-path="url(#body)"><g class="light" fill="currentColor" transform="translate(-4 -11)"><circle cx="52" cy="52" r="19"/><circle cx="84" cy="38" r="25"/><circle cx="114" cy="44" r="21"/><circle cx="140" cy="54" r="15"/><circle cx="164" cy="60" r="10"/><rect x="14" y="54" width="172" height="26" rx="13"/></g></g>
+</svg>

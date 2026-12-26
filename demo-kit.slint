@@ -1,0 +1,218 @@
+// What the scenes of the apps are made of (demo.slint of every app, src/demo.rs). A scene is drawn on a field of
+// 800 × 450 units and goes by one clock, so it is the same on any computer and at any size:
+//
+//   export component Demo inherits Stage { seconds: 12; … }
+//
+//   x: 100 * Look.unit                      a place on the field
+//   Look.part(2, 3)                         0 before the 2nd second, 1 after the 3rd, smoothly between them
+//   Look.mix(40, 200, Look.part(2, 3))      moves from 40 to 200 meanwhile
+//   opacity: Look.during(1, 6)              is there from the 1st second to the 6th, comes and goes softly
+//
+// The scene looks the same at its first and its last second: it goes round.
+
+export global Look {
+    in property <color> bg: #1f2238;
+    in property <color> surface: #2a2e4a;
+    in property <color> hover: #343958;
+    in property <color> active: #3f4568;
+    in property <color> border: #3a3f5e;
+    in property <color> ink: #e8e9f8;
+    in property <color> muted: #9a9fc4;
+    in property <color> accent: #b0c4de;
+    in property <color> accent-ink: #16202c;
+    in property <string> font;
+    in property <bool> playing: true;
+    in-out property <float> u: 1;
+    in-out property <float> time;
+    out property <length> unit: root.u * 1px;
+
+    public pure function part(from: float, to: float) -> float {
+        let p = clamp((root.time - from) / (to - from), 0, 1);
+        return p * p * (3 - 2 * p);
+    }
+    public pure function mix(from: float, to: float, part: float) -> length {
+        return (from + (to - from) * part) * root.unit;
+    }
+    public pure function during(from: float, to: float) -> float {
+        return clamp(min((root.time - from) / 0.35, (to - root.time) / 0.35), 0, 1);
+    }
+    // A press of the mouse at this moment: up to 1 and back.
+    public pure function press(at: float) -> float {
+        return clamp(1 - abs(root.time - at) / 0.22, 0, 1);
+    }
+}
+
+export component Stage inherits Rectangle {
+    // How long the scene goes until it begins again.
+    in property <float> seconds: 12;
+    background: Look.bg;
+    clip: true;
+}
+
+export component Label inherits Text {
+    in property <float> size: 15;
+    font-family: Look.font;
+    font-size: root.size * Look.unit;
+    color: Look.ink;
+    vertical-alignment: center;
+}
+
+// What is going on, one phrase at the bottom of the field.
+export component Caption inherits Label {
+    in property <float> from;
+    in property <float> to;
+    x: 0;
+    y: 398 * Look.unit;
+    width: 800 * Look.unit;
+    height: 40 * Look.unit;
+    size: 18;
+    horizontal-alignment: center;
+    opacity: Look.during(root.from, root.to);
+    visible: self.opacity > 0;
+}
+
+// Lines of text that only look like text. `widths` are parts of the width.
+export component FakeText inherits Rectangle {
+    in property <[float]> widths: [1, 0.9, 0.6];
+    in property <float> line: 8;
+    in property <float> gap: 9;
+    in property <color> ink: Look.muted.with-alpha(0.55);
+    for part[index] in root.widths: Rectangle {
+        x: 0;
+        y: index * (root.line + root.gap) * Look.unit;
+        width: root.width * part;
+        height: root.line * Look.unit;
+        border-radius: self.height / 2;
+        background: root.ink;
+    }
+}
+
+export component FakeCard inherits Rectangle {
+    background: Look.surface;
+    border-radius: 10 * Look.unit;
+    border-width: 1px;
+    border-color: Look.border;
+}
+
+// A window of an app: its name on the left, the three buttons on the right.
+export component FakeWindow inherits Rectangle {
+    in property <string> title;
+    background: Look.bg;
+    border-radius: 12 * Look.unit;
+    border-width: 1px;
+    border-color: Look.active;
+    drop-shadow-blur: 18 * Look.unit;
+    drop-shadow-color: #00000060;
+    Label {
+        x: 16 * Look.unit;
+        y: 0;
+        height: 34 * Look.unit;
+        text: root.title;
+        size: 13;
+        color: Look.muted;
+    }
+    for index in 3: Rectangle {
+        x: root.width - (22 + 16 * index) * Look.unit;
+        y: 13 * Look.unit;
+        width: 8 * Look.unit;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: Look.active;
+    }
+    @children
+}
+
+export component FakeButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary;
+    // 0..1, `Look.press`.
+    in property <float> press;
+    border-radius: 7 * Look.unit;
+    background: root.primary ? Look.accent.mix(Look.ink, 1 - root.press * 0.3) : Look.surface.mix(Look.accent, 1 - root.press * 0.4);
+    Label {
+        width: parent.width;
+        height: parent.height;
+        horizontal-alignment: center;
+        text: root.text;
+        size: 13;
+        color: root.primary ? Look.accent-ink : Look.ink;
+    }
+}
+
+// A key of the keyboard.
+export component Key inherits Rectangle {
+    in property <string> text;
+    in property <float> press;
+    width: 54 * Look.unit;
+    height: 34 * Look.unit;
+    border-radius: 7 * Look.unit;
+    border-width: 1px;
+    border-color: Look.muted;
+    background: Look.surface.mix(Look.accent, 1 - root.press * 0.6);
+    Label {
+        width: parent.width;
+        height: parent.height;
+        horizontal-alignment: center;
+        text: root.text;
+        size: 14;
+    }
+}
+
+// A picture: sky, sun and two hills. `at` 0..1 moves the sun, so a row of them is a film.
+export component FakePicture inherits Rectangle {
+    in property <float> at;
+    background: @linear-gradient(180deg, Look.active 0%, Look.accent.mix(Look.active, 45%) 100%);
+    clip: true;
+    Rectangle {
+        x: parent.width * (0.12 + 0.6 * root.at);
+        y: parent.height * (0.42 - 0.26 * sin(root.at * 180deg));
+        width: parent.height * 0.2;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: Look.ink.with-alpha(0.9);
+    }
+    Rectangle {
+        x: -parent.width * 0.25;
+        y: parent.height * 0.62;
+        width: parent.width * 0.95;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: Look.accent.mix(Look.bg, 38%);
+    }
+    Rectangle {
+        x: parent.width * 0.35;
+        y: parent.height * 0.7;
+        width: parent.width * 1.1;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: Look.accent.mix(Look.bg, 24%);
+    }
+}
+
+// The arrow of the mouse; `press` (`Look.press`) sends a ring from its tip.
+export component Cursor inherits Rectangle {
+    in property <float> press;
+    width: 0px;
+    height: 0px;
+    Rectangle {
+        x: -self.width / 2;
+        y: -self.height / 2;
+        width: (8 + 26 * root.press) * Look.unit;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: Look.accent.with-alpha(0.45);
+        visible: root.press > 0;
+    }
+    Path {
+        x: 0;
+        y: 0;
+        width: 17 * Look.unit;
+        height: 24 * Look.unit;
+        viewbox-width: 17;
+        viewbox-height: 24;
+        fill: Look.ink;
+        stroke: Look.bg;
+        stroke-width: 1.5 * Look.unit;
+        commands: "M 1 1 L 1 19 L 5.6 15 L 8.8 22 L 12 20.6 L 8.9 13.8 L 15 13.4 Z";
+    }
+}

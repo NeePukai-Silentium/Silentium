@@ -1,0 +1,153 @@
+import { Theme, Palette } from "../core/ui/theme.slint";
+
+// The colors of the landscape, all made of the theme's own, so any theme set has its landscape.
+export struct Scenery {
+    far: color,
+    middle: color,
+    near: color,
+    grass: color,
+    petal1: color,
+    petal2: color,
+    petal3: color,
+    heart: color,
+    breeze: color,
+}
+
+// A cloud and its place in the sky (src/landscape.rs).
+export struct CloudSpot {
+    kind: int,
+    size: length,
+    height: length,
+    above: length,
+    lift: float,
+    // Its left edge, in quarters of a pixel: slow and still even.
+    quarter: int,
+}
+
+// Drawn in Rust (src/landscape.rs). Sizes are logical, `scale` makes the pictures sharp.
+export global Landscape {
+    in property <length> ground-height;
+    // The hills and the meadow are cut into upright strips.
+    in property <length> hills-width;
+    in property <length> strip-width;
+    // Where the meadow's strips start in the ground.
+    in property <length> strip-top;
+    // The hills and the clouds come from ready svg files; the debug panel can have them drawn by formulas instead.
+    in property <bool> prepared;
+    in property <[CloudSpot]> clouds;
+    // The time of the sky.
+    in-out property <float> seconds: 40;
+    // One for each strip of the meadow: another number is another picture.
+    in property <[int]> strips;
+    // Animations are on and the window is seen.
+    in-out property <bool> alive;
+    // The wind blows, or what the mouse has touched still sways.
+    in-out property <bool> moving;
+
+    // The bell of the updates sways with the grass under it, degrees.
+    in property <int> bell-turn;
+    pure callback bell(turn: int, solid: bool) -> image;
+
+    pure callback hills(index: int, scale: float, colors: Scenery, prepared: bool) -> image;
+    pure callback meadow(index: int, scale: float, colors: Scenery, frame: int) -> image;
+    pure callback cloud(kind: int, width: length, height: length, scale: float, quarter: int, color: color, shade: color, prepared: bool) -> image;
+    pure callback cloud-top(above: length, size: length, lift: float, sky: length) -> length;
+    // The clouds go on to this moment.
+    callback drift(seconds: float);
+    // A gust of wind.
+    callback blow();
+    callback step(now: duration);
+}
+
+// Hills, flowers, slow clouds and now and then a gust of wind: behind everything in the launcher's window. The size of
+// the window only opens more or less of it; the ground lies at the bottom.
+export component LandscapeView inherits Rectangle {
+    // The theme's colors; while another theme spreads, the landscape turns to it with the wave.
+    property <float> turned: Theme.switching ? clamp(Theme.wave, 0, 1) : 1;
+    pure function shade(new: color, old: color) -> color {
+        return root.turned >= 1 ? new : new.mix(old, root.turned);
+    }
+    property <color> bg: root.shade(Theme.color.bg2, Theme.from-palette.bg2);
+    property <color> hill: root.shade(Theme.color.surface-active, Theme.from-palette.surface-active);
+    property <color> ink: root.shade(Theme.color.text-muted, Theme.from-palette.text-muted);
+    property <color> accent: root.shade(Theme.accent, Theme.from-accent.color);
+    // Clouds are light by day and a pale haze by night.
+    property <color> cloud: root.shade(root.cloud-of(Theme.color), root.cloud-of(Theme.from-palette));
+    property <color> cloud-shade: root.cloud.mix(root.hill, 62%);
+    pure function cloud-of(sky: Palette) -> color {
+        return sky.bg.to-hsv().value > 0.5 ? white.mix(sky.bg, 72%) : sky.surface-active.mix(sky.bg, 75%);
+    }
+    property <Scenery> colors: {
+        far: root.hill.mix(root.bg, 38%),
+        middle: root.hill.mix(root.bg, 68%),
+        near: root.accent.mix(root.hill, 10%),
+        grass: root.accent.mix(root.hill, 24%),
+        petal1: root.accent.mix(root.cloud, 85%),
+        petal2: Theme.danger.mix(root.cloud, 62%),
+        petal3: root.ink.mix(root.cloud, 62%),
+        heart: root.accent.mix(root.bg, 45%),
+        breeze: root.cloud,
+    };
+
+    property <length> sky-height: root.height - Landscape.ground-height;
+    property <bool> alive: root.visible && Theme.anim > 0ms && !Theme.minimized;
+    changed alive => { Landscape.alive = root.alive; }
+    init => { Landscape.alive = root.alive; }
+    property <float> next-gust: 56;
+    property <int> gusts;
+
+    clip: true;
+
+    Timer {
+        interval: 16ms;
+        running: root.alive;
+        triggered => {
+            Landscape.seconds += 0.016;
+            Landscape.drift(Landscape.seconds);
+            // A gust every 22 … 42 seconds.
+            if Landscape.seconds > root.next-gust {
+                root.gusts += 1;
+                root.next-gust = Landscape.seconds + 21.7 + 20.8 * mod(root.gusts * 0.618, 1);
+                Landscape.blow();
+            }
+        }
+    }
+    // The wind and what it bends go at the pace of the screen.
+    Timer {
+        interval: 16ms;
+        running: Landscape.moving && root.alive;
+        triggered => { Landscape.step(animation-tick()); }
+    }
+
+    for spot in Landscape.clouds: Image {
+        width: spot.size;
+        height: spot.height;
+        x: floor(spot.quarter / 4) * Theme.pixel;
+        y: Landscape.cloud-top(spot.above, spot.size, spot.lift, root.sky-height);
+        visible: self.x < root.width && self.x > -self.width && self.y > -self.height;
+        source: Landscape.cloud(spot.kind, self.width, self.height, Theme.scale-factor, spot.quarter, root.cloud, root.cloud-shade, Landscape.prepared);
+        opacity: 0.85;
+    }
+
+    ground := Rectangle {
+        x: 0px;
+        y: root.height - self.height;
+        width: root.width;
+        height: Landscape.ground-height;
+        // The width comes from Rust, a moment after the window is made.
+        for index in ceil(root.width / max(Landscape.hills-width, 100px)): Image {
+            x: index * Landscape.hills-width;
+            width: Landscape.hills-width;
+            height: parent.height;
+            source: Landscape.hills(index, Theme.scale-factor, root.colors, Landscape.prepared);
+        }
+        for frame[index] in Landscape.strips: Image {
+            x: index * Landscape.strip-width;
+            y: Landscape.strip-top;
+            width: Landscape.strip-width;
+            height: parent.height - self.y;
+            visible: self.x < root.width;
+            source: Landscape.meadow(index, Theme.scale-factor, root.colors, frame);
+        }
+    }
+}

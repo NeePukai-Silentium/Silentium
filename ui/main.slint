@@ -1,0 +1,637 @@
+import { Theme, Palette, Accent, Motion } from "../core/ui/theme.slint";
+import { Icons } from "../core/ui/icons.slint";
+import { AppHeader } from "../core/ui/app-header.slint";
+import { SettingsPage, SettingsCard, SettingsNote } from "../core/ui/components/settings-page.slint";
+import { DropZone } from "../core/ui/components/start.slint";
+import { WindowFrame } from "../core/ui/window-frame.slint";
+import { Button, ButtonKind } from "../core/ui/components/button.slint";
+import { IconButton } from "../core/ui/components/icon-button.slint";
+import { Dialog } from "../core/ui/components/dialog.slint";
+import { AnimatedCard, PageFrame, SectionTitle, Grid } from "../core/ui/components/page.slint";
+import { PageScrollArea } from "../core/ui/components/scroll-area.slint";
+import { CheckBox } from "../core/ui/components/checkbox.slint";
+import { MutedText } from "../core/ui/components/label.slint";
+import { PopupMenu, MenuEntry } from "../core/ui/components/context-menu.slint";
+import { ProgressBar } from "../core/ui/components/progress-bar.slint";
+import { Toast } from "../core/ui/components/toast.slint";
+import { TooltipLayer } from "../core/ui/components/tooltip.slint";
+import { ThemePicker, ThemeChoice, ThemeCard } from "../core/ui/components/theme-picker.slint";
+
+import { Updates, UpdateState, UpdateOffer, UpdateCard } from "../core/ui/components/updates.slint";
+import { FollowBell } from "bell.slint";
+import { FormatsBlock, Format } from "formats.slint";
+import { LandscapeView, Landscape, Scenery, CloudSpot } from "landscape.slint";
+
+export { Theme, Palette, Accent, Icons, ThemeChoice, ThemeCard, Landscape, Scenery, CloudSpot, Updates, UpdateState }
+export enum AppAction { install, update, launch }
+export enum Page { apps, details, settings }
+export struct Listing { id: string, name: string, initial: string, tagline: string, state: string, action: AppAction, installed: bool, external: bool }
+
+// The icon of an app (`core\icons\apps\<id>.svg`); an app without one gets its letter in the accent circle.
+component AppMark inherits Rectangle {
+    in property <string> id;
+    in property <string> letter;
+    pure function picture(id: string) -> image {
+        if id == "arca" { return @image-url("../core/icons/apps/arca.svg"); }
+        if id == "cinemora" { return @image-url("../core/icons/apps/cinemora.svg"); }
+        if id == "collecta" { return @image-url("../core/icons/apps/collecta.svg"); }
+        if id == "pictora" { return @image-url("../core/icons/apps/pictora.svg"); }
+        if id == "scriptora" { return @image-url("../core/icons/apps/scriptora.svg"); }
+        if id == "silentium" { return @image-url("../core/icons/apps/silentium.svg"); }
+        if id == "vision" { return @image-url("../core/icons/apps/vision.svg"); }
+        return @image-url("");
+    }
+    property <image> icon: root.picture(root.id);
+    property <bool> has-icon: self.icon.width > 0;
+    width: Theme.control-height * 1.3;
+    height: self.width;
+    border-radius: self.width / 2;
+    background: root.has-icon ? transparent : Theme.accent-at(self.absolute-position.x, self.absolute-position.y);
+    if root.has-icon: Image {
+        width: parent.width;
+        height: parent.height;
+        source: root.icon;
+        image-fit: contain;
+    }
+    if !root.has-icon: Text {
+        text: root.letter;
+        color: Theme.accent-text-at(self.absolute-position.x, self.absolute-position.y);
+        font-size: Theme.font-size * 1.3;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// A few short points under a title.
+component PointsCard inherits AnimatedCard {
+    in property <string> title;
+    in property <[string]> points;
+    VerticalLayout {
+        padding: Theme.unit * 4;
+        spacing: Theme.unit * 2;
+        SectionTitle { text: root.title; }
+        for point in root.points: HorizontalLayout {
+            spacing: Theme.unit * 2;
+            MutedText { text: "•"; vertical-alignment: top; }
+            Text {
+                horizontal-stretch: 1;
+                text: point;
+                wrap: word-wrap;
+                color: (Theme.switching ? Theme.at(self.absolute-position.x, self.absolute-position.y).text : Theme.color.text);
+            }
+        }
+    }
+}
+
+// An app of the catalog: its mark, name, tagline and state, and its one main action. A click elsewhere opens its page.
+component AppCard inherits Rectangle {
+    in property <Listing> app;
+    // This app is being installed, updated or removed.
+    in property <bool> busy;
+    // Something else is: the action waits.
+    in property <bool> locked;
+    callback open();
+    callback act();
+
+    pure function action-icon(action: AppAction) -> image {
+        if action == AppAction.update { return Icons.refresh-cw; }
+        if action == AppAction.launch { return Icons.play; }
+        return Icons.download;
+    }
+    pure function action-label(action: AppAction) -> string {
+        if action == AppAction.update { return "Обновить"; }
+        if action == AppAction.launch { return "Запустить"; }
+        return "Установить";
+    }
+
+    border-radius: Theme.radius;
+    // The landscape shows through.
+    background: touch.has-hover ? (Theme.switching ? Theme.at(self.absolute-position.x, self.absolute-position.y).surface-hover : Theme.color.surface-hover).with-alpha(0.82)
+        : (Theme.switching ? Theme.at(self.absolute-position.x, self.absolute-position.y).surface : Theme.color.surface).with-alpha(0.66);
+    animate background { duration: Theme.anim; easing: Motion.easing; }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.open(); }
+    }
+
+    VerticalLayout {
+        padding: Theme.unit * 4;
+        spacing: Theme.unit * 2;
+        HorizontalLayout {
+            spacing: Theme.unit * 3;
+            AppMark { id: root.app.id; letter: root.app.initial; }
+            VerticalLayout {
+                alignment: center;
+                Text {
+                    text: root.app.name;
+                    font-weight: 600;
+                    overflow: elide;
+                    color: (Theme.switching ? Theme.at(self.absolute-position.x, self.absolute-position.y).text : Theme.color.text);
+                }
+                MutedText {
+                    text: root.app.state;
+                    overflow: elide;
+                }
+            }
+        }
+        Text {
+            vertical-stretch: 1;
+            text: root.app.tagline;
+            wrap: word-wrap;
+            overflow: elide;
+            vertical-alignment: top;
+            color: (Theme.switching ? Theme.at(self.absolute-position.x, self.absolute-position.y).text : Theme.color.text);
+        }
+        HorizontalLayout {
+            spacing: Theme.unit * 3;
+            Rectangle {
+                horizontal-stretch: 1;
+                if root.busy: ProgressBar {
+                    y: (parent.height - self.height) / 2;
+                    width: parent.width;
+                    indeterminate: true;
+                    phase: mod(animation-tick() / 1.4s, 1);
+                }
+            }
+            IconButton {
+                icon: root.action-icon(root.app.action);
+                primary: true;
+                label: root.action-label(root.app.action);
+                enabled: !root.locked && !root.busy;
+                clicked => { root.act(); }
+            }
+        }
+    }
+}
+
+export component MainWindow inherits Window {
+    changed minimized => { Theme.minimized = self.minimized; }
+    title: "Silentium";
+    no-frame: true;
+    min-width: 560px;
+    min-height: 420px;
+    // The first start: three cards in a row, and the hills begin under two rows of them.
+    preferred-width: 960px;
+    preferred-height: 700px;
+    default-font-size: Theme.font-size;
+    default-font-family: Theme.font-family;
+    background: Theme.own-corners ? transparent : (Theme.switching ? Theme.at(self.absolute-position.x, self.absolute-position.y).bg : Theme.color.bg);
+
+    in property <[Listing]> apps;
+    in property <Listing> selected;
+    in property <string> summary;
+    in property <[string]> features;
+    // What people do with the app; what its new version brings.
+    in property <[string]> scenarios;
+    in property <[string]> notes;
+    // The scene of the app (src/demo.rs).
+    in property <component-factory> demo;
+    in property <bool> demo-ready;
+    out property <bool> demo-playing: root.page == Page.details && root.demo-ready && Landscape.alive;
+    changed demo-playing => { root.demo-changed(); }
+    callback demo-changed();
+    // Between the threads of demo.rs.
+    callback demo-read(string, string);
+    // Windows starts the check for updates with itself.
+    in property <bool> following;
+    callback follow();
+    // The catalog for checks is only in a development build.
+    in property <bool> testing;
+    // The file types of the selected app (FormatsBlock).
+    in property <[Format]> formats;
+    in property <string> formats-offered;
+    in property <string> formats-beside;
+    property <bool> formats-editing;
+    // The question before an app is installed: what it will offer to open.
+    in-out property <bool> install-ask;
+    in property <bool> loading;
+    // The id of the app being installed, updated or removed; empty when nothing is.
+    in property <string> working-id;
+    in property <bool> uninstall-only;
+    in property <bool> default-available;
+    in property <bool> updating-launcher;
+    in property <string> toast;
+    in property <bool> toast-shown;
+    // An exe is dragged over the window.
+    in property <bool> drop-hover;
+    in-out property <bool> confirm;
+    in-out property <Page> page: Page.apps;
+    in-out property <bool> stable-only;
+    property <bool> working: root.working-id != "" || root.updating-launcher;
+    property <bool> more-open;
+    property <length> side: max(Theme.unit * 6, (root.width - Theme.scrollbar-gutter - Theme.unit * 230) / 2);
+
+    callback minimize-window();
+    callback pick-catalog();
+    callback select-app(string);
+    callback primary(string);
+    callback uninstall();
+    callback install();
+    callback format-toggled(int);
+    callback formats-all(bool);
+    changed selected => { root.formats-editing = false; }
+    callback filter-changed();
+    callback close-window();
+    callback set-default();
+    callback open-folder();
+    // Choose an app's exe where it lies (an app outside Programs\Silentium).
+    callback locate();
+    callback file-dropped(string);
+
+    pure function action-label(action: AppAction) -> string {
+        if action == AppAction.update { return "Обновить"; }
+        if action == AppAction.launch { return "Запустить"; }
+        return "Установить";
+    }
+
+    frame := WindowFrame {
+        width: root.width;
+        height: root.height;
+        maximized: root.maximized;
+
+        Rectangle {
+            width: frame.inner-width;
+            height: frame.inner-height;
+
+            LandscapeView {
+                width: parent.width;
+                height: parent.height;
+            }
+
+            // Esc closes the menu, then goes back to the list.
+            FocusScope {
+                width: 0px;
+                height: 0px;
+                init => { self.focus(); }
+                key-pressed(event) => {
+                    if event.text != Key.Escape { return reject; }
+                    if root.confirm || root.uninstall-only { return reject; }
+                    if root.install-ask {
+                        root.install-ask = false;
+                        return accept;
+                    }
+                    if root.more-open {
+                        root.more-open = false;
+                    } else if root.page != Page.apps {
+                        root.page = Page.apps;
+                    }
+                    accept
+                }
+            }
+
+            VerticalLayout {
+                header := AppHeader {
+                    title: "Silentium";
+                    maximized: root.maximized;
+                    gear: !root.uninstall-only;
+                    home-clicked => { root.more-open = false; root.page = Page.apps; }
+                    back: root.page == Page.details && !root.uninstall-only;
+                    back-clicked => { root.more-open = false; root.page = Page.apps; }
+                    settings-open: root.page == Page.settings;
+                    settings-clicked => {
+                        root.more-open = false;
+                        root.page = root.page == Page.settings ? Page.apps : Page.settings;
+                    }
+                    minimize => { root.minimize-window(); }
+                    toggle-maximize => { root.maximized = !root.maximized; }
+                    close => { if !root.working { root.close-window(); } }
+                    HorizontalLayout {
+                        horizontal-stretch: 1;
+                        spacing: Theme.unit * 2;
+                        alignment: start;
+                    }
+                }
+                Rectangle {
+                    vertical-stretch: 1;
+
+                    // ---- The apps of the catalog ----
+                    PageFrame {
+                        active: root.page == Page.apps;
+                        width: parent.width;
+                        height: parent.height;
+                        PageScrollArea {
+                            width: parent.width;
+                            height: parent.height;
+                            content-height: list.preferred-height;
+                            list := VerticalLayout {
+                                width: parent.width;
+                                height: self.preferred-height;
+                                padding-left: root.side;
+                                padding-right: root.side;
+                                padding-top: Theme.unit * 2;
+                                // The last cards come out from over the bell.
+                                padding-bottom: Theme.unit * 18;
+                                spacing: Theme.unit * 3;
+                                alignment: start;
+                                if root.apps.length == 0: MutedText {
+                                    height: Theme.control-height * 3;
+                                    horizontal-alignment: center;
+                                    text: root.loading ? "Загрузка каталога…" : "Приложений пока нет. Перетащите сюда файл .exe приложения Silentium.";
+                                }
+                                grid := Rectangle {
+                                    property <length> gap: Theme.unit * 3;
+                                    property <int> columns: Grid.columns(self.width, Theme.unit * 66, self.gap);
+                                    property <length> cell: Grid.cell(self.width, self.columns, self.gap);
+                                    property <length> row-height: Theme.unit * 38;
+                                    height: max(0px, Grid.rows(root.apps.length, self.columns) * (self.row-height + self.gap) - self.gap);
+                                    for app[index] in root.apps: AppCard {
+                                        x: Grid.x(index, grid.columns, grid.cell, grid.gap);
+                                        y: Grid.y(index, grid.columns, grid.row-height, grid.gap);
+                                        width: grid.cell;
+                                        height: grid.row-height;
+                                        app: app;
+                                        busy: root.working-id == app.id;
+                                        locked: root.working;
+                                        open => { root.select-app(app.id); }
+                                        act => { root.primary(app.id); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // ---- One app ----
+                    PageFrame {
+                        active: root.page == Page.details;
+                        width: parent.width;
+                        height: parent.height;
+                        PageScrollArea {
+                            width: parent.width;
+                            height: parent.height;
+                            content-height: details.preferred-height;
+                            details := VerticalLayout {
+                                width: parent.width;
+                                height: self.preferred-height;
+                                padding-left: root.side;
+                                padding-right: root.side;
+                                padding-top: Theme.unit * 2;
+                                padding-bottom: Theme.unit * 6;
+                                spacing: Theme.unit * 4;
+                                alignment: start;
+                                HorizontalLayout {
+                                    spacing: Theme.unit * 4;
+                                    AppMark { id: root.selected.id; letter: root.selected.initial; }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        horizontal-stretch: 1;
+                                        Text {
+                                            text: root.selected.name;
+                                            font-size: Theme.title-font-size;
+                                            font-weight: 600;
+                                            color: (Theme.switching ? Theme.at(self.absolute-position.x, self.absolute-position.y).text : Theme.color.text);
+                                        }
+                                        MutedText { text: root.selected.state; }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        HorizontalLayout {
+                                            spacing: Theme.unit * 2;
+                                            if root.working-id == root.selected.id: VerticalLayout {
+                                                alignment: center;
+                                                width: Theme.control-height * 3;
+                                                ProgressBar {
+                                                    indeterminate: true;
+                                                    phase: mod(animation-tick() / 1.4s, 1);
+                                                }
+                                            }
+                                            Button {
+                                                kind: ButtonKind.primary;
+                                                text: root.action-label(root.selected.action);
+                                                enabled: !root.working;
+                                                clicked => { root.primary(root.selected.id); }
+                                            }
+                                            more := IconButton {
+                                                icon: Icons.ellipsis;
+                                                label: "Ещё";
+                                                active: root.more-open;
+                                                visible: !root.uninstall-only;
+                                                enabled: !root.working;
+                                                clicked => { root.more-open = !root.more-open; }
+                                            }
+                                        }
+                                    }
+                                }
+                                if root.summary != "": Text {
+                                    text: root.summary;
+                                    wrap: word-wrap;
+                                    color: (Theme.switching ? Theme.at(self.absolute-position.x, self.absolute-position.y).text : Theme.color.text);
+                                }
+                                if root.demo-ready: Rectangle {
+                                    property <length> shown-width: min(parent.width - root.side * 2, Theme.unit * 190);
+                                    height: self.shown-width * 9 / 16;
+                                    ComponentContainer {
+                                        x: (parent.width - self.width) / 2;
+                                        width: parent.shown-width;
+                                        height: parent.height;
+                                        component-factory: root.demo;
+                                    }
+                                }
+                                if root.selected.action == AppAction.update && root.notes.length > 0: PointsCard { title: "Что нового"; points: root.notes; }
+                                if root.scenarios.length > 0: PointsCard { title: "Для чего"; points: root.scenarios; }
+                                if root.features.length > 0: PointsCard { title: "Что умеет"; points: root.features; }
+                                if root.formats.length > 0 || root.formats-beside != "": AnimatedCard {
+                                    VerticalLayout {
+                                        padding: Theme.unit * 4;
+                                        spacing: Theme.unit * 2;
+                                        SectionTitle { text: "Форматы файлов"; }
+                                        FormatsBlock {
+                                            app-name: root.selected.name;
+                                            formats: root.formats;
+                                            offered: root.formats-offered;
+                                            beside: root.formats-beside;
+                                            editing <=> root.formats-editing;
+                                            toggled(index) => { root.format-toggled(index); }
+                                            all(on) => { root.formats-all(on); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // ---- Settings ----
+                    SettingsPage {
+                        active: root.page == Page.settings;
+                        width: parent.width;
+                        height: parent.height;
+                        SettingsCard {
+                            title: "Тема";
+                            ThemePicker { app-name: "Silentium"; }
+                        }
+                        SettingsCard {
+                            title: "Приложения";
+                            HorizontalLayout {
+                                alignment: start;
+                                Button {
+                                    text: "Указать расположение приложения…";
+                                    enabled: !root.working;
+                                    clicked => { root.locate(); }
+                                }
+                            }
+                            SettingsNote {
+                                text: "Silentium видит приложения в папке «Programs\\Silentium». Приложение в другой папке можно выбрать здесь или перетащить его файл .exe в окно.";
+                            }
+                        }
+                        SettingsCard {
+                            title: "Каталог";
+                            CheckBox {
+                                text: "Только стабильные версии";
+                                checked <=> root.stable-only;
+                                toggled => { root.filter-changed(); }
+                            }
+                            if root.testing: HorizontalLayout {
+                                spacing: Theme.unit * 3;
+                                alignment: start;
+                                Button {
+                                    text: "Открыть каталог из файла…";
+                                    enabled: !root.working;
+                                    clicked => { root.pick-catalog(); }
+                                }
+                                MutedText { text: "для проверки сборок"; }
+                            }
+                        }
+                        UpdateCard { app-name: "Silentium"; }
+                        SettingsCard {
+                            title: "О программе";
+                            SettingsNote { text: "Интерфейс работает на Slint (slint.dev). Лицензии сторонних библиотек, шрифтов и значков — в файле THIRD-PARTY.md репозитория программы на GitHub."; }
+                        }
+                    }
+                }
+            }
+
+            if root.more-open: TouchArea {
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.down {
+                        root.more-open = false;
+                    }
+                }
+            }
+            PopupMenu {
+                x: clamp(more.absolute-position.x - frame.margin + more.width - self.width, Theme.unit * 2, max(Theme.unit * 2, parent.width - self.width - Theme.unit * 2));
+                y: more.absolute-position.y - frame.margin + more.height + Theme.unit;
+                list-width: Theme.control-height * 7;
+                shown: root.more-open;
+                // Rows: 0 default app, 1 open folder, 2 locate, 3 separator, 4 remove; an app that isn't there has only «locate».
+                entries: !root.selected.installed
+                    ? [{ icon: Icons.folder-search, text: "Указать расположение…" }]
+                    : root.default-available
+                    ? [{ icon: Icons.star, text: "Программа по умолчанию…" }, { icon: Icons.folder-open, text: "Открыть папку" }, { icon: Icons.folder-search, text: "Указать расположение…" }, { separator: true }, { icon: Icons.trash-2, text: root.selected.external ? "Забыть" : "Удалить", danger: true }]
+                    : [{ icon: Icons.folder-open, text: "Открыть папку" }, { icon: Icons.folder-search, text: "Указать расположение…" }, { separator: true }, { icon: Icons.trash-2, text: root.selected.external ? "Забыть" : "Удалить", danger: true }];
+                activated(index) => {
+                    root.more-open = false;
+                    let row = !root.selected.installed ? 2 : index + (root.default-available ? 0 : 1);
+                    if row == 0 { root.set-default(); }
+                    if row == 1 { root.open-folder(); }
+                    if row == 2 { root.locate(); }
+                    if row == 4 { root.confirm = true; }
+                }
+            }
+
+            bell := FollowBell {
+                x: Theme.unit * 4;
+                y: parent.height - self.height - Theme.unit * 4;
+                visible: root.page == Page.apps && !root.uninstall-only;
+                on: root.following;
+                toggled => { root.follow(); }
+            }
+
+            UpdateOffer {
+                x: (parent.width - self.width) / 2;
+                y: header.height;
+                available-width: parent.width - Theme.unit * 8;
+            }
+
+            // An exe dragged over the window: dropping it adds the app from where it lies.
+            DropZone {
+                x: Theme.unit * 6;
+                y: header.height + Theme.unit * 2;
+                width: parent.width - Theme.unit * 12;
+                zone-height: parent.height - self.y - Theme.unit * 6;
+                expansion: 0px;
+                hover: true;
+                telling: true;
+                icon: Icons.folder-search;
+                text: "Добавить приложение из этого файла";
+                opacity: root.drop-hover ? 1 : 0;
+                visible: self.opacity > 0;
+                animate opacity { duration: Theme.anim; easing: Motion.easing; }
+            }
+
+            Toast {
+                x: (parent.width - self.width) / 2;
+                width: min(parent.width - Theme.unit * 8, self.text-width + Theme.unit * 8);
+                height: Theme.control-height + Theme.unit * 2;
+                // In a narrow window it stands over the bell.
+                property <length> under: bell.visible && self.x < bell.x + bell.width + Theme.unit * 2 ? bell.height + Theme.unit * 2 : 0px;
+                property <length> animated-y: parent.height - self.height - Theme.unit * 6 - self.under + (root.toast-shown ? 0 : Theme.unit * 4);
+                y: Motion.position(self.animated-y, parent.absolute-position.y);
+                opacity: root.toast-shown ? 1 : 0;
+                visible: self.opacity > 0;
+                animate animated-y, opacity { duration: Theme.anim; easing: Motion.easing; }
+                text: root.toast;
+            }
+
+            install-dialog := Dialog {
+                width: parent.width;
+                height: parent.height;
+                shown: root.install-ask;
+                title: "Установить " + root.selected.name + "?";
+                card-width: Theme.control-height * 17;
+                dismissed => { root.install-ask = false; }
+                FormatsBlock {
+                    app-name: root.selected.name;
+                    formats: root.formats;
+                    offered: root.formats-offered;
+                    beside: root.formats-beside;
+                    editing <=> root.formats-editing;
+                    chips-limit: max(Theme.control-height * 2, install-dialog.body-height-limit - Theme.control-height * 9);
+                    toggled(index) => { root.format-toggled(index); }
+                    all(on) => { root.formats-all(on); }
+                }
+                HorizontalLayout {
+                    spacing: Theme.unit * 2;
+                    alignment: end;
+                    Button { text: "Отмена"; clicked => { root.install-ask = false; } }
+                    Button {
+                        kind: ButtonKind.primary;
+                        text: "Установить";
+                        clicked => { root.install-ask = false; root.install(); }
+                    }
+                }
+            }
+
+            Dialog {
+                width: parent.width;
+                height: parent.height;
+                shown: root.confirm;
+                title: (root.selected.external ? "Забыть " : "Удалить ") + root.selected.name + "?";
+                dismissed => { root.confirm = false; if root.uninstall-only { root.close-window(); } }
+                MutedText {
+                    text: root.selected.external
+                        ? "Silentium перестанет показывать его, ярлык в «Пуске» и запись в «Приложениях» Windows уйдут. Сам файл приложения останется на месте."
+                        : "Приложение, его ярлык в «Пуске» и запись в «Приложениях» Windows. Ваши файлы и настройки не трогаются.";
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: Theme.unit * 2;
+                    alignment: end;
+                    Button { text: "Отмена"; clicked => { root.confirm = false; if root.uninstall-only { root.close-window(); } } }
+                    Button {
+                        kind: ButtonKind.danger;
+                        text: root.selected.external ? "Забыть" : "Удалить";
+                        clicked => { root.confirm = false; root.uninstall(); }
+                    }
+                }
+            }
+
+            TooltipLayer {
+                width: parent.width;
+                height: parent.height;
+                origin-x: frame.margin;
+                origin-y: frame.margin;
+            }
+        }
+    }
+}

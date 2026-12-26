@@ -1,0 +1,81 @@
+import { Theme, Motion } from "../core/ui/theme.slint";
+import { Icon } from "../core/ui/components/icon.slint";
+import { Hint } from "../core/ui/components/hint.slint";
+import { Landscape } from "landscape.slint";
+
+// «Следить за обновлениями»: a check box that is a bell. Switched off, it glows softly and sways when the wind of the
+// landscape comes by; switched on, it sends out one ring, comes to rest and takes the accent color.
+export component FollowBell inherits Rectangle {
+    in property <bool> on;
+    callback toggled();
+
+    property <length> bell: Theme.icon-size * 1.35;
+    // One for the ring just sent out, zero when there is none to send.
+    property <float> ring: root.on ? 1 : 0;
+    animate ring { duration: root.on ? Theme.anim * 5 : 0ms; easing: ease-out; }
+    // In steps: the glow is redrawn no oftener than the eye sees it.
+    property <float> breath: round((0.5 + 0.5 * sin(Landscape.seconds * 105deg)) * 24) / 24;
+    property <color> accent: Theme.accent-at(self.absolute-position.x, self.absolute-position.y);
+
+    width: row.preferred-width;
+    height: Theme.control-height + Theme.unit * 2;
+    border-radius: self.height / 2;
+    background: (Theme.switching ? Theme.at(self.absolute-position.x, self.absolute-position.y).surface : Theme.color.surface).with-alpha(touch.has-hover ? 0.92 : 0.72);
+    animate background { duration: Theme.anim; easing: Motion.easing; }
+
+    Image {
+        x: mark.x + mark.width / 2 - self.width / 2;
+        width: root.height * 1.7;
+        height: self.width;
+        source: @image-url("../assets/glow.svg");
+        colorize: root.accent;
+        opacity: root.on ? 0 : Landscape.alive ? 0.12 + 0.3 * root.breath : 0.25;
+        visible: self.opacity > 0;
+        animate opacity { duration: root.on ? Theme.anim-long : 0ms; }
+    }
+    if root.ring > 0 && root.ring < 1: Rectangle {
+        x: mark.x + (mark.width - self.width) / 2;
+        width: root.bell * (1 + root.ring * 2.2);
+        height: self.width;
+        border-radius: self.width / 2;
+        border-width: 2px;
+        border-color: root.accent.with-alpha(0.8 * (1 - root.ring));
+    }
+
+    mark := Rectangle {
+        x: Theme.unit * 3;
+        width: root.bell;
+        height: root.bell;
+        Icon {
+            width: root.bell;
+            height: root.bell;
+            source: Landscape.bell(root.on ? 0 : Landscape.bell-turn, root.on);
+            colorize: root.on ? root.accent : (Theme.switching ? Theme.at(self.absolute-position.x, self.absolute-position.y).text : Theme.color.text);
+            animate colorize { duration: Theme.anim-long; easing: Motion.easing; }
+        }
+    }
+    row := HorizontalLayout {
+        padding-left: Theme.unit * 5 + root.bell;
+        padding-right: Theme.unit * 5;
+        Text {
+            text: "Следить за обновлениями";
+            vertical-alignment: center;
+            color: (Theme.switching ? Theme.at(self.absolute-position.x, self.absolute-position.y).text : Theme.color.text);
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.toggled(); }
+    }
+    Hint {
+        hovered: touch.has-hover;
+        text: "Silentium один раз проверит обновления при запуске Windows и сообщит, если вышла новая версия. Окно не откроется, в фоне ничего не останется.";
+        anchor-x: root.absolute-position.x + root.width / 2;
+        anchor-y: root.absolute-position.y;
+    }
+    accessible-role: checkbox;
+    accessible-label: "Следить за обновлениями";
+    accessible-checkable: true;
+    accessible-checked: root.on;
+    accessible-action-default => { root.toggled(); }
+}
