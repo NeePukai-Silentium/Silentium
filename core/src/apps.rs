@@ -41,6 +41,14 @@ const KNOWN: &[(&str, &str, &[&str])] = &[
     ("silentium", "Silentium", &[]),
 ];
 
+/// Where all that is published stands, a repository for each app.
+pub const GITHUB: &str = "https://raw.githubusercontent.com/NeePukai-Silentium";
+
+/// What an app keeps on this computer: its settings, lists and caches.
+pub fn data_folder(app: &str) -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Silentium").join(app))
+}
+
 pub fn install_root() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Programs").join("Silentium"))
 }

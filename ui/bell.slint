@@ -9,7 +9,8 @@ export component FollowBell inherits Rectangle {
     in property <bool> on;
     callback toggled();
 
-    property <length> bell: Theme.icon-size * 1.35;
+    // Whole pixels: the picture never moves by a part of one.
+    property <length> bell: round(Theme.icon-size * 1.35 / Theme.pixel / 3) * 3 * Theme.pixel;
     // One for the ring just sent out, zero when there is none to send.
     property <float> ring: root.on ? 1 : 0;
     animate ring { duration: root.on ? Theme.anim * 5 : 0ms; easing: ease-out; }
@@ -24,13 +25,14 @@ export component FollowBell inherits Rectangle {
     background: (Theme.switching ? Theme.at(self.absolute-position.x, self.absolute-position.y).surface : Theme.color.surface).with-alpha(touch.has-hover ? 0.92 : 0.72);
     animate background { duration: Theme.anim; easing: Motion.easing; }
 
+    // The light keeps inside the plate.
     Image {
         x: mark.x + mark.width / 2 - self.width / 2;
-        width: root.height * (1.5 + (Landscape.alive ? 0.4 * root.breath : 0.2));
+        width: root.height * (Landscape.alive ? 0.86 + 0.14 * root.breath : 0.94);
         height: self.width;
         source: @image-url("../assets/glow.svg");
         colorize: root.accent;
-        opacity: root.on ? 0 : Landscape.alive ? 0.08 + 0.62 * root.breath : 0.3;
+        opacity: root.on ? 0 : Landscape.alive ? 0.1 + 0.75 * root.breath : 0.4;
         visible: self.opacity > 0;
         animate opacity { duration: root.on ? Theme.anim-long : 0ms; }
     }
@@ -50,9 +52,10 @@ export component FollowBell inherits Rectangle {
         Icon {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            width: root.bell * 4 / 3 * (root.on ? 1 : 1 + Landscape.bell-hop);
+            width: root.bell * 5 / 3;
             height: self.width;
-            source: Landscape.bell(root.on ? 0 : Landscape.bell-turn, root.on);
+            source: root.on ? Landscape.bell(0, 0, 0, true, self.width / Theme.pixel)
+                : Landscape.bell(Landscape.bell-turn, Landscape.bell-blur, Landscape.bell-hop, false, self.width / Theme.pixel);
             colorize: root.on ? root.accent : (Theme.switching ? Theme.at(self.absolute-position.x, self.absolute-position.y).text : Theme.color.text);
             animate colorize { duration: Theme.anim-long; easing: Motion.easing; }
         }

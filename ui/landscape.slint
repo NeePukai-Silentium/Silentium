@@ -44,11 +44,12 @@ export global Landscape {
     // The wind blows, or what the mouse has touched still sways.
     in-out property <bool> moving;
 
-    // The bell of the updates sways with the grass under it, degrees.
-    in property <int> bell-turn;
-    // And hops a little meanwhile: how much larger it is.
+    // The bell of the updates rings in the wind: degrees, by how many of them it blurs, how much larger it is.
+    in property <float> bell-turn;
+    in property <float> bell-blur;
     in property <float> bell-hop;
-    pure callback bell(turn: int, solid: bool) -> image;
+    // A square of so many pixels; the bell takes 24 parts of its 40, in the middle.
+    pure callback bell(turn: float, blur: float, hop: float, solid: bool, pixels: int) -> image;
 
     pure callback hills(index: int, scale: float, colors: Scenery, prepared: bool) -> image;
     pure callback meadow(index: int, scale: float, colors: Scenery, frame: int) -> image;

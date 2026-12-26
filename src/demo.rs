@@ -111,10 +111,17 @@ impl Demo {
         self.scene.take();
         window.set_demo_ready(false);
         window.set_demo(Default::default());
+        let own = crate::silentium::config::dev_file(&format!(r"..\..\..\_{}\public\demo.slint", app.name));
+        let here = own.map_or_else(|| remote::kept_demo(app), |file| std::fs::read_to_string(file).ok());
+        // Its place is taken at once; an app with no scene, or with a draft of one, has none.
+        let scene = here.as_ref().is_some_and(|text| text.contains("inherits Stage"));
+        window.set_demo_expected(scene);
+        if here.is_some() && !scene {
+            return;
+        }
         let (weak, app) = (window.as_weak(), app.clone());
         std::thread::spawn(move || {
-            let own = crate::silentium::config::dev_file(&format!(r"..\..\..\_{}\public\demo.slint", app.name));
-            let Ok(text) = own.map_or_else(|| remote::demo(&app), std::fs::read_to_string) else { return };
+            let Some(text) = here.or_else(|| remote::demo(&app).ok()) else { return };
             let _ = weak.upgrade_in_event_loop(move |window| window.invoke_demo_read(key.into(), text.into()));
         });
     }
@@ -124,7 +131,9 @@ impl Demo {
         if *self.shown.borrow() != key {
             return;
         }
-        let Some(definition) = compile(text.to_string()) else { return };
+        let definition = compile(text.to_string());
+        window.set_demo_expected(definition.is_some());
+        let Some(definition) = definition else { return };
         let (scene, weak) = (self.scene.clone(), window.as_weak());
         #[allow(deprecated)]
         window.set_demo(slint::ComponentFactory::new(move |place| {

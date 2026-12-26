@@ -1,30 +1,49 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError, TryLockError};
 
 use sha2::{Digest, Sha256};
 use zip::ZipArchive;
 
 use crate::catalog::{self, App, Catalog, Manifest, Package};
-use crate::silentium::install_self::recorded_version;
+use crate::silentium::install_self::{lock, record, write_records};
+pub use crate::silentium::install_self::records;
 use crate::silentium::{apps, files};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 const MANAGED_COMPONENT: &str = ".silentium-component";
 
-pub fn apply(root: &Path, base: Option<&Path>, catalog: &Catalog, app: &App) -> io::Result<()> {
-    let (root, _lock) = locked(root)?;
-    let mut installed = records(&root)?;
+/// Installs or updates an app. Several may go at the same time: they wait for each other only to change what is
+/// installed. `progress`: 0..1 while the files are downloaded, below zero when how much is left isn't known.
+pub fn apply(root: &Path, base: Option<&Path>, catalog: &Catalog, app: &App, progress: &dyn Fn(f32)) -> io::Result<()> {
+    plain_directory(root, true)?;
+    let root = root.canonicalize()?;
     let target = root.join(&app.name);
-    plain_directory(&target, false)?;
-    if target.exists() && !installed.get(&app.id).is_some_and(|entry| root.join(&entry.exe) == target.join(format!("{}.exe", app.id))) {
-        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "Папка приложения уже существует"));
+    let vacant = |installed: &apps::InstalledApps| {
+        plain_directory(&target, false)?;
+        if target.exists() && !installed.get(&app.id).is_some_and(|entry| root.join(&entry.exe) == target.join(format!("{}.exe", app.id))) {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "Папка приложения уже существует"));
+        }
+        Ok(())
+    };
+    vacant(&records(&root)?)?;
+
+    let shared = root.join("Shared");
+    let component = |id: &str| {
+        let item = catalog.components.iter().find(|item| item.id == id);
+        item.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("Нет компонента {id}")))
+    };
+    let mut size = app.package.size;
+    for id in app.components.iter().filter(|id| !shared.join(id).is_dir()) {
+        size += component(id)?.package.size;
     }
+    let part_of = |before: u64, package: &Package, part: f32| (before as f32 + package.size as f32 * part) / size.max(1) as f32;
 
     let stage = Stage::create(&root)?;
-    extract(base, &app.package, &stage.path.join("app"))?;
+    extract(base, &app.package, &stage.path.join("app"), &|part| progress(part_of(0, &app.package, part)))?;
     let prepared = stage.path.join("app");
     let manifest = read_manifest(&prepared)?;
     if manifest.id != app.id
@@ -36,25 +55,44 @@ pub fn apply(root: &Path, base: Option<&Path>, catalog: &Catalog, app: &App) -> 
         return Err(io::Error::new(io::ErrorKind::InvalidData, "Манифест архива расходится с каталогом"));
     }
 
-    let mut components = ComponentChanges::default();
-    for id in &manifest.components {
-        let shared = root.join("Shared");
-        plain_directory(&shared, true)?;
-        let target = shared.join(id);
-        plain_directory(&target, false)?;
-        if target.is_dir() {
-            continue;
+    // Two apps may need the same component: the second one waits until the first is done and finds it in place.
+    static COMPONENTS: Mutex<()> = Mutex::new(());
+    let _turn = match COMPONENTS.try_lock() {
+        _ if manifest.components.is_empty() => None,
+        Ok(turn) => Some(turn),
+        Err(TryLockError::Poisoned(turn)) => Some(turn.into_inner()),
+        Err(TryLockError::WouldBlock) => {
+            progress(-1.0);
+            Some(COMPONENTS.lock().unwrap_or_else(PoisonError::into_inner))
         }
-        let item = catalog
-            .components
-            .iter()
-            .find(|item| item.id == *id)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("Нет компонента {id}")))?;
-        let source = stage.path.join(format!("component-{id}"));
-        extract(base, &item.package, &source)?;
-        files::atomic_create(&source.join(MANAGED_COMPONENT), id.as_bytes())?;
-        fs::rename(source, &target)?;
-        components.added.push(target);
+    };
+    let own = |id: &str| stage.path.join(format!("component-{id}"));
+    let mut before = app.package.size;
+    let _lock = loop {
+        for id in &manifest.components {
+            plain_directory(&shared, true)?;
+            plain_directory(&shared.join(id), false)?;
+            if shared.join(id).is_dir() || own(id).is_dir() {
+                continue;
+            }
+            let package = &component(id)?.package;
+            extract(base, package, &own(id), &|part| progress(part_of(before, package, part).min(1.0)))?;
+            files::atomic_create(&own(id).join(MANAGED_COMPONENT), id.as_bytes())?;
+            before += package.size;
+        }
+        let lock = locked(&root)?.1;
+        // The last app that used a component may have been removed meanwhile, and the component with it.
+        if manifest.components.iter().all(|id| shared.join(id).is_dir() || own(id).is_dir()) {
+            break lock;
+        }
+    };
+    progress(-1.0);
+    let mut installed = records(&root)?;
+    vacant(&installed)?;
+    let mut components = ComponentChanges::default();
+    for id in manifest.components.iter().filter(|id| !shared.join(id).is_dir()) {
+        fs::rename(own(id), shared.join(id))?;
+        components.added.push(shared.join(id));
     }
 
     let previous = stage.path.join("previous");
@@ -66,14 +104,7 @@ pub fn apply(root: &Path, base: Option<&Path>, catalog: &Catalog, app: &App) -> 
         restore(&stage, &previous, &target)?;
         return Err(error);
     }
-    let entry = apps::InstalledApp {
-        version: recorded_version(&manifest.version),
-        exe: Path::new(&manifest.name).join(manifest.exe),
-        provides: manifest.provides,
-        ..Default::default()
-    };
-    let entry = entry.with_choice_of(installed.get(&app.id));
-    installed.insert(app.id.clone(), entry);
+    record(&mut installed, &manifest, Path::new(&manifest.name).join(&manifest.exe));
     if let Err(error) = write_records(&root, &installed) {
         if let Err(rollback) = fs::rename(&target, &prepared) {
             stage.keep.set(true);
@@ -135,13 +166,6 @@ fn require_closed(exe: &Path) -> io::Result<()> {
         .map_err(|error| io::Error::other(format!("Закройте приложение или проверьте доступ к файлу: {error}")))
 }
 
-pub fn records(root: &Path) -> io::Result<apps::InstalledApps> {
-    match apps::installed(root) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(apps::InstalledApps::new()),
-        result => result,
-    }
-}
-
 pub fn installed_manifest(root: &Path, id: &str) -> io::Result<Manifest> {
     let records = records(root)?;
     let entry = records.get(id).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Приложение не установлено"))?;
@@ -177,12 +201,9 @@ pub fn discover(root: &Path) -> io::Result<apps::InstalledApps> {
     let (root, _lock) = locked(root)?;
     let mut installed = records(&root)?;
     for manifest in found {
-        installed.entry(manifest.id.clone()).or_insert_with(|| apps::InstalledApp {
-            version: crate::silentium::install_self::recorded_version(&manifest.version),
-            exe: Path::new(&manifest.name).join(&manifest.exe),
-            provides: manifest.provides,
-            ..Default::default()
-        });
+        if !installed.contains_key(&manifest.id) {
+            record(&mut installed, &manifest, Path::new(&manifest.name).join(&manifest.exe));
+        }
     }
     write_records(&root, &installed)?;
     Ok(installed)
@@ -197,14 +218,7 @@ pub fn adopt(root: &Path, exe: &Path) -> io::Result<Manifest> {
     let own = root.join(&manifest.name).join(&manifest.exe);
     let recorded = if own.canonicalize().ok().as_deref() == Some(exe.as_path()) { Path::new(&manifest.name).join(&manifest.exe) } else { exe };
     let mut installed = records(&root)?;
-    let entry = apps::InstalledApp {
-        version: recorded_version(&manifest.version),
-        exe: recorded,
-        provides: manifest.provides.clone(),
-        ..Default::default()
-    };
-    let entry = entry.with_choice_of(installed.get(&manifest.id));
-    installed.insert(manifest.id.clone(), entry);
+    record(&mut installed, &manifest, recorded);
     write_records(&root, &installed)?;
     Ok(manifest)
 }
@@ -285,14 +299,17 @@ pub fn place_service_copy(root: &Path, current: &Path, version: &str) -> io::Res
 /// No app is left: the service copy goes too, with the records and the folders once they are empty. A copy that is
 /// running (Windows asked it to remove the last app) is removed by `cmd` a moment after it exits.
 pub fn retire_service_copy(root: &Path, current: &Path) -> io::Result<()> {
+    let (_, lock) = locked(root)?;
     if !records(root)?.is_empty() {
         return Ok(());
     }
     let directory = root.join("Silentium");
     let exe = directory.join("silentium.exe");
-    for file in [directory.join("version.txt"), directory.join("silentium.png"), directory.join("silentium.old.exe"), root.join("installed.toml"), root.join(".install.lock")] {
+    for file in [directory.join("version.txt"), directory.join("silentium.png"), directory.join("silentium.old.exe"), root.join("installed.toml")] {
         let _ = fs::remove_file(file);
     }
+    drop(lock);
+    let _ = fs::remove_file(root.join(".install.lock"));
     if exe.is_file() && current.canonicalize().ok() == exe.canonicalize().ok() {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -324,6 +341,7 @@ pub fn update_self(
     base: Option<&Path>,
     package: &Package,
     current: &Path,
+    progress: &dyn Fn(f32),
     restart: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
     let (root, _lock) = locked(root)?;
@@ -333,7 +351,7 @@ pub fn update_self(
     }
     let stage = Stage::create(&root)?;
     let prepared = stage.path.join("launcher");
-    extract(base, package, &prepared)?;
+    extract(base, package, &prepared, progress)?;
     let manifest = read_manifest(&prepared)?;
     if manifest.id != "silentium" || manifest.name != "Silentium" || manifest.version != package.version {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "Обновление Silentium расходится с каталогом"));
@@ -367,21 +385,17 @@ pub fn clear_old_launcher(current: &Path) -> io::Result<()> {
         Err(error) => Err(error),
     }
 }
-fn write_records(root: &Path, records: &apps::InstalledApps) -> io::Result<()> {
-    let data = toml::to_string(records).map_err(io::Error::other)?;
-    files::atomic_write(&root.join("installed.toml"), data.as_bytes())
-}
 
+/// The root, checked, and its lock.
 fn locked(root: &Path) -> io::Result<(PathBuf, File)> {
     plain_directory(root, true)?;
     let root = root.canonicalize()?;
-    let lock = root.join(".install.lock");
-    if let Ok(meta) = fs::symlink_metadata(&lock)
+    if let Ok(meta) = fs::symlink_metadata(root.join(".install.lock"))
         && (!meta.is_file() || reparse(&meta))
     {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Некорректная блокировка установки"));
     }
-    let lock = OpenOptions::new().write(true).create(true).truncate(false).share_mode(0).open(lock)?;
+    let lock = lock(&root)?;
     Ok((root, lock))
 }
 
@@ -520,8 +534,32 @@ fn local_archive(base: &Path, package: &Package) -> io::Result<File> {
     OpenOptions::new().read(true).share_mode(1).open(path)
 }
 
+/// A download that tells how far it is, 0..1.
+struct Told<'a> {
+    file: &'a mut File,
+    size: u64,
+    done: u64,
+    progress: &'a dyn Fn(f32),
+}
+
+impl Write for Told<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let count = self.file.write(bytes)?;
+        let before = self.done * 200 / self.size;
+        self.done += count as u64;
+        if self.done * 200 / self.size != before {
+            (self.progress)(self.done as f32 / self.size as f32);
+        }
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
 /// Downloads the package, checks it and lays its files into `destination`: those of a zip, or an exe with its manifest.
-fn extract(base: Option<&Path>, package: &Package, destination: &Path) -> io::Result<()> {
+fn extract(base: Option<&Path>, package: &Package, destination: &Path, progress: &dyn Fn(f32)) -> io::Result<()> {
     if package.size == 0 || package.size > 2 * 1024 * 1024 * 1024 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "Некорректный размер файла в каталоге"));
     }
@@ -530,7 +568,7 @@ fn extract(base: Option<&Path>, package: &Package, destination: &Path) -> io::Re
     } else {
         let mut download =
             OpenOptions::new().read(true).write(true).create_new(true).share_mode(0).open(destination.with_extension("download"))?;
-        crate::http::download(&package.url, package.size, &mut download)?;
+        crate::http::download(&package.url, package.size, Told { file: &mut download, size: package.size, done: 0, progress })?;
         download.seek(SeekFrom::Start(0))?;
         download
     };
@@ -648,10 +686,10 @@ mod tests {
             size: bytes.len() as u64,
             sha256: Sha256::digest(&bytes).iter().map(|value| format!("{value:02x}")).collect(),
         };
-        assert!(update_self(&root, Some(&base), &package, &current, |_| Err(io::Error::other("failed to start"))).is_err());
+        assert!(update_self(&root, Some(&base), &package, &current, &|_| {}, |_| Err(io::Error::other("failed to start"))).is_err());
         assert_eq!(fs::read(&current).unwrap(), b"old version");
         assert!(!old_launcher(&current).exists());
-        update_self(&root, Some(&base), &package, &current, |exe| {
+        update_self(&root, Some(&base), &package, &current, &|_| {}, |exe| {
             assert_eq!(fs::read(exe)?, b"new version");
             Ok(())
         })
@@ -706,6 +744,56 @@ mod tests {
     }
 
     #[test]
+    fn apps_go_at_the_same_time_and_share_a_component() {
+        fn packed(archive: &Path, files: &[(&str, &str)]) -> String {
+            let mut zip = zip::ZipWriter::new(File::create(archive).unwrap());
+            for (name, text) in files {
+                zip.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+                zip.write_all(text.as_bytes()).unwrap();
+            }
+            zip.finish().unwrap();
+            let bytes = fs::read(archive).unwrap();
+            let sha: String = Sha256::digest(&bytes).iter().map(|value| format!("{value:02x}")).collect();
+            format!(r#""url":"{}","sha256":"{sha}","size":{}"#, archive.file_name().unwrap().to_str().unwrap(), bytes.len())
+        }
+        let temp = std::env::temp_dir().join(format!("silentium-together-{}", std::process::id()));
+        fs::create_dir(&temp).unwrap();
+        let base = temp.canonicalize().unwrap();
+        let root = base.join("install");
+        let tool = packed(&base.join("tool.zip"), &[("tool.exe", "tool")]);
+        let catalog: Catalog =
+            serde_json::from_str(&format!(r#"{{"schema":1,"apps":[],"components":[{{"id":"tool","version":"1.0",{tool}}}]}}"#)).unwrap();
+        let apps: Vec<App> = ["One", "Two", "Three", "Four"]
+            .iter()
+            .map(|name| {
+                let id = name.to_lowercase();
+                let manifest = format!("id='{id}'\nname='{name}'\nversion='0.1.0'\nexe='{id}.exe'\ncomponents=['tool']");
+                let package = packed(&base.join(format!("{id}.zip")), &[(&format!("{id}.exe"), "app"), ("silentium.toml", &manifest)]);
+                serde_json::from_str(&format!(
+                    r#"{{"id":"{id}","name":"{name}","tagline":"т","summary":"т","version":"0.1.0","stage":"nigredo","components":["tool"],{package}}}"#
+                ))
+                .unwrap()
+            })
+            .collect();
+        std::thread::scope(|scope| {
+            for app in &apps {
+                scope.spawn(|| apply(&root, Some(&base), &catalog, app, &|_| {}).unwrap());
+            }
+        });
+        assert_eq!(records(&root).unwrap().len(), apps.len());
+        assert_eq!(fs::read(root.join(r"Shared\tool\tool.exe")).unwrap(), b"tool");
+        std::thread::scope(|scope| {
+            for app in &apps {
+                scope.spawn(|| uninstall(&root, app).unwrap());
+            }
+        });
+        assert!(records(&root).unwrap().is_empty());
+        assert!(!root.join(r"Shared\tool").exists());
+        assert_eq!(fs::read_dir(root.join(".staging")).unwrap().count(), 0);
+        fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
     fn local_install_update_reject_bad_hash_and_uninstall() {
         let temp = std::env::temp_dir().join(format!("silentium-install-{}", std::process::id()));
         fs::create_dir(&temp).unwrap();
@@ -734,11 +822,11 @@ mod tests {
             app.package.version = version.into();
             app.package.size = bytes.len() as u64;
             app.package.sha256 = Sha256::digest(&bytes).iter().map(|value| format!("{value:02x}")).collect();
-            apply(&root, Some(&base), &catalog, &app).unwrap();
+            apply(&root, Some(&base), &catalog, &app, &|_| {}).unwrap();
             assert_eq!(fs::read(root.join("Pictora/pictora.exe")).unwrap(), version.as_bytes());
         }
         app.package.sha256 = "bad".into();
-        assert!(apply(&root, Some(&base), &catalog, &app).is_err());
+        assert!(apply(&root, Some(&base), &catalog, &app, &|_| {}).is_err());
         assert_eq!(records(&root).unwrap()["pictora"].version, "0.2.0-nigredo");
         assert_eq!(fs::read(root.join("Pictora/pictora.exe")).unwrap(), b"0.2.0");
         uninstall(&root, &app).unwrap();

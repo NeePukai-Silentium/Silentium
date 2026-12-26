@@ -27,10 +27,12 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use catalog::{App, Catalog};
+use silentium::install_self::recorded_version;
 use silentium::manifest::shown_version;
 use silentium::registration;
 use slint::winit_030::winit::event::WindowEvent;
@@ -64,25 +66,40 @@ impl FormatsChoice {
     /// The two lists of its record (`InstalledApp`).
     fn turned_off(&self, formats: &FormatsOf) -> (Vec<String>, Vec<String>) {
         let default = self.default_for(formats);
-        let open_off: Vec<String> = formats.all.iter().filter(|ext| !self.open_on || self.open_off.contains(ext)).cloned().collect();
-        let off = formats.all.iter().filter(|ext| if formats.offered.contains(ext) { !default.contains(ext) } else { open_off.contains(ext) });
-        (off.cloned().collect(), open_off)
+        let open_off: Vec<String> = formats.others.iter().filter(|ext| !self.open_on || self.open_off.contains(ext)).cloned().collect();
+        let off = formats.offered.iter().filter(|ext| !default.contains(ext)).chain(&open_off).cloned().collect();
+        (off, open_off)
     }
 }
 
-/// The formats of an app: those it may be the default program for, and all of them, the others first.
+/// The formats of an app: those it is made for, to be their default program, and those it can open as well.
 struct FormatsOf {
     offered: Vec<String>,
-    all: Vec<String>,
+    others: Vec<String>,
 }
 
 impl FormatsOf {
     fn new(groups: &[catalog::FileType]) -> Self {
         let offered = silentium::manifest::extensions(groups, true, &[]);
-        let mut all = silentium::manifest::extensions(groups, false, &[]);
-        all.extend(offered.iter().cloned());
-        Self { offered, all }
+        let others = silentium::manifest::extensions(groups, false, &[]).into_iter().filter(|ext| !offered.contains(ext)).collect();
+        Self { offered, others }
     }
+}
+
+/// What the thread of a job tells the window: how far it is (`install::apply`), and how it ended — an error beside the
+/// work that is done.
+enum News {
+    Progress(f32),
+    Done(std::io::Result<Option<std::io::Error>>),
+}
+
+/// An app that is being installed, updated or removed.
+struct Job {
+    name: String,
+    remove: bool,
+    update: bool,
+    progress: f32,
+    news: Receiver<News>,
 }
 
 struct Launcher {
@@ -91,7 +108,10 @@ struct Launcher {
     current_exe: PathBuf,
     catalog: RefCell<Option<(Arc<Catalog>, Option<PathBuf>)>>,
     recorded: RefCell<silentium::apps::InstalledApps>,
-    task: Timer,
+    jobs: RefCell<HashMap<String, Job>>,
+    jobs_timer: Timer,
+    /// How the last jobs ended, while the message about them is on the screen.
+    ended: RefCell<Vec<String>>,
     catalog_task: Timer,
     catalog_period: Timer,
     toast_timer: Timer,
@@ -110,6 +130,7 @@ impl Launcher {
         window.set_toast(text.into());
         window.set_toast_shown(true);
         let weak = self.ui.clone();
+        self.ended.take();
         self.toast_timer.start(TimerMode::SingleShot, Duration::from_secs(if long { 7 } else { 4 }), move || {
             if let Some(window) = weak.upgrade() {
                 window.set_toast_shown(false);
@@ -152,8 +173,8 @@ impl Launcher {
             let Some(launcher) = owner.upgrade() else { return };
             let result = match receive.try_recv() {
                 Ok(result) => result,
-                Err(std::sync::mpsc::TryRecvError::Empty) => return,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(std::io::Error::other("Проверка прервана")),
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => Err(std::io::Error::other("Проверка прервана")),
             };
             launcher.catalog_task.stop();
             let Some(window) = launcher.ui.upgrade() else { return };
@@ -200,6 +221,9 @@ impl Launcher {
             None => shown_version(&app.package.version),
         };
         let action = [AppAction::Update, AppAction::Launch, AppAction::Install][priority as usize];
+        let jobs = self.jobs.borrow();
+        let job = jobs.get(&app.id);
+        let doing = job.map(job_words);
         (
             priority,
             Listing {
@@ -207,11 +231,13 @@ impl Launcher {
                 name: app.name.as_str().into(),
                 initial: app.name.chars().next().map(String::from).unwrap_or_default().into(),
                 tagline: app.tagline.as_str().into(),
-                brief: brief.into(),
-                state: state.into(),
+                brief: doing.clone().unwrap_or(brief).into(),
+                state: doing.unwrap_or(state).into(),
                 action,
                 installed: installed.is_some(),
                 external: installed.is_some_and(|entry| entry.exe.is_absolute()),
+                busy: job.is_some(),
+                progress: job.map_or(0.0, |job| job.progress),
             },
         )
     }
@@ -245,6 +271,11 @@ impl Launcher {
             .map(|app| (app.order, self.row(app)))
             .collect();
         apps.sort_by_key(|(order, (priority, _))| (*priority, *order));
+        if !self.jobs.borrow().is_empty() {
+            // The cards stay where they are while the user may be pressing one after another.
+            let shown: Vec<SharedString> = window.get_apps().iter().map(|row| row.id).collect();
+            apps.sort_by_key(|(_, (_, row))| shown.iter().position(|id| *id == row.id).unwrap_or(usize::MAX));
+        }
         let rows: Vec<_> = apps.into_iter().map(|(_, (_, row))| row).collect();
         window.set_apps(ModelRc::new(VecModel::from(rows)));
         if window.get_page() == Page::Details
@@ -257,7 +288,8 @@ impl Launcher {
     /// An exe the user chose or dropped on the window: the app it is goes on the list from where it lies.
     fn adopt(&self, exe: &Path) {
         let Some(window) = self.ui.upgrade() else { return };
-        if window.get_working_id() != "" || window.get_updating_launcher() {
+        let known = embedded::manifest(exe).ok();
+        if window.get_updating_launcher() || known.is_some_and(|manifest| self.jobs.borrow().contains_key(&manifest.id)) {
             return;
         }
         let manifest = match install::adopt(&self.root, exe) {
@@ -270,7 +302,7 @@ impl Launcher {
         self.refresh(&window);
         let path = self.recorded.borrow().get(&manifest.id).map(|entry| self.root.join(&entry.exe)).unwrap_or_else(|| exe.to_path_buf());
         let registered = if self.native_registration {
-            let version = silentium::install_self::recorded_version(&manifest.version);
+            let version = recorded_version(&manifest.version);
             registration::register_at(&self.root, &path, &manifest, &version).err()
         } else {
             None
@@ -299,13 +331,13 @@ impl Launcher {
             default_on: true,
             default_off: formats.offered.iter().filter(|ext| !is_default(ext)).cloned().collect(),
             open_on: true,
-            open_off: formats.all.iter().filter(|ext| open_off.contains(ext) || (off.contains(ext) && !formats.offered.contains(ext))).cloned().collect(),
+            open_off: formats.others.iter().filter(|ext| open_off.contains(ext) || off.contains(ext)).cloned().collect(),
         };
         // With nothing left the box is off, and switched on again it takes them all.
         if choice.default_off.len() == formats.offered.len() {
             (choice.default_on, choice.default_off) = (false, Vec::new());
         }
-        if choice.open_off.len() == formats.all.len() {
+        if choice.open_off.len() == formats.others.len() {
             (choice.open_on, choice.open_off) = (false, Vec::new());
         }
         (formats, choice)
@@ -325,8 +357,9 @@ impl Launcher {
         };
         window.set_default_on(choice.default_on);
         window.set_default_names(names(&formats.offered, &choice.default_off));
+        window.set_formats_held(formats.offered.iter().any(|ext| Self::is_held(&app.id, ext)));
         window.set_open_on(choice.open_on);
-        window.set_open_names(names(&formats.all, &choice.open_off));
+        window.set_open_names(names(&formats.others, &choice.open_off));
         let records = self.recorded.borrow();
         let offers = records.get(&app.id).is_some_and(|entry| formats.offered.iter().any(|ext| !entry.formats_off.contains(ext)));
         window.set_default_available(self.native_registration && self.is_installed(&app.id) && offers);
@@ -336,15 +369,36 @@ impl Launcher {
         self.recorded.borrow().get(id).is_some_and(|entry| self.root.join(&entry.exe).is_file())
     }
 
+    /// The formats may have been given to the app in the settings of Windows meanwhile.
+    fn window_returned(&self) {
+        let Some(window) = self.ui.upgrade() else { return };
+        let id = window.get_selected().id;
+        if window.get_page() != Page::Details || !self.native_registration || !self.is_installed(&id) {
+            return;
+        }
+        let Some(app) = self.find(&id) else { return };
+        self.show_formats(&window, &app);
+        for (index, format) in self.formats.iter().enumerate().filter(|(_, format)| format.held) {
+            if !Self::is_held(&id, &format.name) {
+                self.formats.set_row_data(index, Format { held: false, on: true, ..format });
+            }
+        }
+    }
+
+    fn is_held(id: &str, ext: &str) -> bool {
+        registration::is_held(id, &format!("{id}.exe"), ext)
+    }
+
     /// The formats of a list come out to be chosen; nothing changes until they are accepted.
     fn open_formats(&self, list: FormatList) {
         let Some(app) = self.ui.upgrade().and_then(|window| self.find(&window.get_selected().id)) else { return };
         let (formats, choice) = self.formats_of(&app);
         let (all, off) = match list {
             FormatList::DefaultApp => (formats.offered, choice.default_off),
-            FormatList::OpenWith => (formats.all, choice.open_off),
+            FormatList::OpenWith => (formats.others, choice.open_off),
         };
-        self.formats.set_vec(all.into_iter().map(|name| Format { on: !off.contains(&name), name: name.into() }).collect::<Vec<_>>());
+        let held = |name: &String| list == FormatList::DefaultApp && Self::is_held(&app.id, name);
+        self.formats.set_vec(all.into_iter().map(|name| Format { on: !off.contains(&name), held: held(&name), name: name.into() }).collect::<Vec<_>>());
     }
 
     fn mark_formats(&self, change: impl Fn(usize, bool) -> bool) {
@@ -410,7 +464,7 @@ impl Launcher {
             registration::give_back(&manifest, &given)?;
             let left = registration::make_default(&manifest, &taken)?;
             if !left.is_empty() {
-                self.toast(not_taken(&left), true);
+                self.toast(NOT_TAKEN, true);
             }
         }
         Ok(())
@@ -421,6 +475,10 @@ impl Launcher {
         let Some(window) = self.ui.upgrade() else { return };
         let Some(app) = self.find(id) else { return };
         if !self.is_installed(id) && app.file_types.iter().any(|group| !group.extensions.is_empty()) {
+            // From the list it begins with everything on; the page shows what was chosen there.
+            if window.get_page() != Page::Details {
+                self.chosen.borrow_mut().remove(id);
+            }
             self.show(&window, &app);
             window.set_formats_picking(false);
             window.set_install_ask(true);
@@ -437,9 +495,8 @@ impl Launcher {
     fn show(&self, window: &MainWindow, app: &App) {
         window.set_selected(self.row(app).1);
         window.set_summary(app.summary.as_str().into());
-        let features: Vec<SharedString> = app.features.iter().map(|feature| feature.as_str().into()).collect();
-        window.set_features(ModelRc::new(VecModel::from(features)));
         let points = |points: &[String]| ModelRc::new(VecModel::from(points.iter().map(SharedString::from).collect::<Vec<_>>()));
+        window.set_features(points(&app.features));
         window.set_scenarios(points(&app.scenarios));
         window.set_notes(points(&app.notes));
         self.show_formats(window, app);
@@ -464,11 +521,6 @@ impl Launcher {
         }
     }
 
-    /// The version of the launcher itself that was turned down: from then on it is only in the settings.
-    fn refused_file() -> Option<PathBuf> {
-        Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"Silentium\Launcher\refused-update.txt"))
-    }
-
     fn offer_own_update(&self, window: &MainWindow) {
         let updates = window.global::<Updates>();
         let version = self.catalog.borrow().as_ref().and_then(|(catalog, _)| catalog.silentium.as_ref().map(|release| release.version.clone()));
@@ -482,12 +534,16 @@ impl Launcher {
         updates.set_offered(!refused);
     }
 
+    /// The version of the launcher itself whose offer was closed: from then on only the button in the header tells of it.
+    fn refused_file() -> Option<PathBuf> {
+        Some(silentium::apps::data_folder("Launcher")?.join("refused-update.txt"))
+    }
+
     fn refuse_own_update(&self) {
         let source = self.catalog.borrow();
         let version = source.as_ref().and_then(|(catalog, _)| catalog.silentium.as_ref()).map(|release| release.version.as_str());
         if let (Some(version), Some(file)) = (version, Self::refused_file()) {
-            let _ = file.parent().map(std::fs::create_dir_all);
-            let _ = silentium::files::atomic_write(&file, version.as_bytes());
+            let _ = silentium::files::keep(&file, version.as_bytes());
         }
     }
 
@@ -505,8 +561,7 @@ impl Launcher {
             if let Err(error) = done {
                 let _ = weak.upgrade_in_event_loop(move |window| {
                     window.set_following(!on);
-                    window.set_toast(format!("Не получилось: {error}").into());
-                    window.set_toast_shown(true);
+                    window.invoke_told(format!("Не получилось: {error}").into());
                 });
             }
         });
@@ -515,7 +570,12 @@ impl Launcher {
     /// Replaces this file with the new version of the catalog and starts it.
     fn update_launcher(&self) {
         let Some(window) = self.ui.upgrade() else { return };
-        if window.get_working_id() != "" || window.get_updating_launcher() {
+        if window.get_updating_launcher() {
+            return;
+        }
+        // It ends with a restart.
+        if !self.jobs.borrow().is_empty() {
+            self.toast(WAIT, false);
             return;
         }
         let source = self.catalog.borrow();
@@ -524,11 +584,15 @@ impl Launcher {
         let weak = window.as_weak();
         window.set_updating_launcher(true);
         let updates = window.global::<Updates>();
-        updates.set_progress(-1.0);
+        updates.set_progress(0.0);
         updates.set_state(UpdateState::Loading);
         updates.set_offered(true);
         std::thread::spawn(move || {
-            let result = install::update_self(&root, None, &release, &current, |exe| {
+            let bar = weak.clone();
+            let progress = move |part: f32| {
+                let _ = bar.upgrade_in_event_loop(move |window| window.global::<Updates>().set_progress(part));
+            };
+            let result = install::update_self(&root, None, &release, &current, &progress, |exe| {
                 std::process::Command::new(exe).arg("--after-update").spawn().map(drop)
             });
             let _ = weak.upgrade_in_event_loop(move |window| {
@@ -549,7 +613,7 @@ impl Launcher {
 
     fn action(self: &Rc<Self>, id: &str, remove: bool) {
         let Some(window) = self.ui.upgrade() else { return };
-        if window.get_working_id() != "" || window.get_updating_launcher() {
+        if window.get_updating_launcher() || self.jobs.borrow().contains_key(id) {
             return;
         }
         let Some(app) = self.find(id) else { return };
@@ -570,8 +634,12 @@ impl Launcher {
         let name = app.name.clone();
         // An update leaves the formats as they are.
         let choice = (!remove && !self.is_installed(id)).then(|| self.chosen.borrow_mut().remove(id).unwrap_or_default());
-        window.set_working_id(id.into());
-        let (send, receive) = std::sync::mpsc::channel();
+        let (send, news) = std::sync::mpsc::channel();
+        // Nothing else is being put there: with the last app the rest may go too.
+        let alone = self.jobs.borrow().is_empty();
+        let job = Job { name, remove, update: self.is_installed(id), progress: if remove || base.is_some() { -1.0 } else { 0.0 }, news };
+        self.jobs.borrow_mut().insert(id.to_string(), job);
+        self.show_job(&window, id);
         std::thread::spawn(move || {
             let result = (|| {
                 if remove && external {
@@ -584,7 +652,7 @@ impl Launcher {
                     let registration = native_registration.then(|| install::installed_manifest(&root, &app.id));
                     install::uninstall(&root, &app)?;
                     let error = registration.and_then(|manifest| manifest.and_then(|manifest| registration::unregister(&manifest)).err());
-                    if native_registration {
+                    if native_registration && alone {
                         if install::records(&root).is_ok_and(|records| records.is_empty()) {
                             // The start with Windows is of the copy that goes now.
                             let _ = registration::unfollow_updates();
@@ -594,7 +662,9 @@ impl Launcher {
                     return Ok(error);
                 }
                 let catalog = catalog.ok_or_else(|| std::io::Error::other("Каталог недоступен"))?;
-                install::apply(&root, base.as_deref(), &catalog, &app)?;
+                install::apply(&root, base.as_deref(), &catalog, &app, &|part| {
+                    let _ = send.send(News::Progress(part));
+                })?;
                 let manifest = install::installed_manifest(&root, &app.id)?;
                 let formats = FormatsOf::new(&manifest.file_types);
                 if let Some(choice) = &choice {
@@ -606,48 +676,189 @@ impl Launcher {
                 }
                 let registered = install::place_service_copy(&root, &current, env!("CARGO_PKG_VERSION")).and_then(|()| {
                     silentium::install_self::warm_up(&root.join(&manifest.name).join(&manifest.exe), "--warm-up");
-                    registration::register(&root, &manifest, &silentium::install_self::recorded_version(&app.package.version))?;
+                    // Apps share some formats: their records change one app at a time.
+                    static WINDOWS: Mutex<()> = Mutex::new(());
+                    let _turn = WINDOWS.lock().unwrap_or_else(PoisonError::into_inner);
+                    registration::register(&root, &manifest, &recorded_version(&app.package.version))?;
                     registration::make_default(&manifest, &choice.map(|choice| choice.default_for(&formats)).unwrap_or_default())
                 });
                 Ok(match registered {
                     Ok(left) if left.is_empty() => None,
-                    Ok(left) => Some(std::io::Error::other(not_taken(&left))),
+                    Ok(_) => Some(std::io::Error::other(NOT_TAKEN)),
                     Err(error) => Some(std::io::Error::other(format!("Регистрация в Windows: {error}"))),
                 })
             })();
-            let _ = send.send(result);
+            let _ = send.send(News::Done(result));
         });
         let owner = Rc::downgrade(self);
-        self.task.start(TimerMode::Repeated, Duration::from_millis(100), move || {
-            let Some(launcher) = owner.upgrade() else { return };
-            let result = match receive.try_recv() {
-                Ok(result) => result,
-                Err(std::sync::mpsc::TryRecvError::Empty) => return,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(std::io::Error::other("Операция прервана")),
-            };
-            launcher.task.stop();
-            let Some(window) = launcher.ui.upgrade() else { return };
-            window.set_working_id("".into());
+        self.jobs_timer.start(TimerMode::Repeated, Duration::from_millis(100), move || {
+            if let Some(launcher) = owner.upgrade() {
+                launcher.hear_jobs();
+            }
+        });
+    }
+
+    /// Takes what the jobs told since the last time.
+    fn hear_jobs(&self) {
+        let Some(window) = self.ui.upgrade() else { return };
+        let (mut moved, mut done) = (Vec::new(), Vec::new());
+        for (id, job) in self.jobs.borrow_mut().iter_mut() {
+            loop {
+                match job.news.try_recv() {
+                    Ok(News::Progress(part)) => {
+                        job.progress = part;
+                        moved.push(id.clone());
+                    }
+                    Ok(News::Done(result)) => {
+                        done.push((id.clone(), result));
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        done.push((id.clone(), Err(std::io::Error::other("Операция прервана"))));
+                        break;
+                    }
+                }
+            }
+        }
+        for id in moved {
+            self.show_job(&window, &id);
+        }
+        if done.is_empty() {
+            return;
+        }
+        for (id, result) in done {
+            let Some(Job { name, remove, .. }) = self.jobs.borrow_mut().remove(&id) else { continue };
             if remove && window.get_uninstall_only() && matches!(result, Ok(None)) {
                 let _ = window.hide();
                 return;
             }
-            let (text, long) = match result {
-                Ok(Some(error)) if remove => (format!("{name} удалено. Записи Windows: {error}"), true),
-                Ok(Some(error)) => (format!("{name} установлено. {error}"), true),
-                Ok(None) if remove => (format!("{name} удалено"), false),
-                Ok(None) => (format!("{name} готово к запуску"), false),
-                Err(error) => (format!("Не получилось: {error}"), true),
-            };
-            launcher.toast(text, long);
-            launcher.refresh(&window);
-        });
+            self.tell_end(&window, match result {
+                Ok(Some(error)) if remove => format!("{name} удалено. Записи Windows: {error}"),
+                Ok(Some(error)) => format!("{name} установлено. {error}"),
+                Ok(None) if remove => format!("{name} удалено"),
+                Ok(None) => format!("{name} готово к запуску"),
+                Err(error) => format!("{name}: не получилось. {error}"),
+            });
+        }
+        if self.jobs.borrow().is_empty() {
+            self.jobs_timer.stop();
+        }
+        self.refresh(&window);
+    }
+
+    /// The window stays until everything is in its place.
+    fn may_close(&self) -> bool {
+        let free = self.jobs.borrow().is_empty() && !self.ui.upgrade().is_some_and(|window| window.get_updating_launcher());
+        if !free {
+            self.toast(WAIT, false);
+        }
+        free
+    }
+
+    /// How far a job is, on its card and on the page of the app.
+    fn show_job(&self, window: &MainWindow, id: &str) {
+        let jobs = self.jobs.borrow();
+        let Some(job) = jobs.get(id) else { return };
+        put_job(window, id, job.progress, &job_words(job));
+    }
+
+    /// One message for the jobs that end while it is on the screen: none covers another.
+    fn tell_end(&self, window: &MainWindow, text: String) {
+        let mut ended = if window.get_toast_shown() { self.ended.take() } else { Vec::new() };
+        ended.push(text);
+        self.toast(ended.join("\n"), true);
+        self.ended.replace(ended);
     }
 }
 
-/// Windows kept another program for some formats all the same.
-fn not_taken(formats: &[String]) -> String {
-    format!("Windows оставила прежнюю программу для: {}. Выбрать другую можно в меню ⋯ на странице приложения", formats.join(", "))
+fn job_words(job: &Job) -> String {
+    match job {
+        Job { remove: true, .. } => "Удаление…".into(),
+        Job { progress, .. } if *progress >= 0.0 => loading_words(*progress),
+        Job { update: true, .. } => "Обновление…".into(),
+        _ => "Установка…".into(),
+    }
+}
+
+fn loading_words(part: f32) -> String {
+    format!("Загрузка · {:.0} %", part * 100.0)
+}
+
+fn put_job(window: &MainWindow, id: &str, progress: f32, words: &str) {
+    let busy = |row: Listing| Listing { busy: true, progress, brief: words.into(), state: words.into(), ..row };
+    let rows = window.get_apps();
+    if let Some((index, row)) = rows.iter().enumerate().find(|(_, row)| row.id == id) {
+        rows.set_row_data(index, busy(row));
+    }
+    let selected = window.get_selected();
+    if selected.id == id {
+        window.set_selected(busy(selected));
+    }
+}
+
+/// Windows gives some formats only by its own settings.
+const NOT_TAKEN: &str = "Часть форматов можно назначить только вручную, на странице приложения";
+const WAIT: &str = "Дождитесь окончания установки";
+
+/// `--show-update`: how an update of the launcher and of two apps looks. Nothing is downloaded; it begins again and again.
+#[cfg(feature = "dev")]
+fn show_update(launcher: &Rc<Launcher>, window: &MainWindow) {
+    let (owner, begun, was) = (Rc::downgrade(launcher), std::time::Instant::now(), Cell::new(false));
+    let cards = Timer::default();
+    cards.start(TimerMode::Repeated, Duration::from_millis(100), move || {
+        let Some(launcher) = owner.upgrade() else { return };
+        let Some(window) = launcher.ui.upgrade() else { return };
+        let time = begun.elapsed().as_secs_f32() % 14.0;
+        let on = time < 11.0;
+        for (id, speed, end) in [("vision", 8.0, "Обновление…"), ("scriptora", 5.0, "Установка…")] {
+            let part = time / speed;
+            if on && part < 1.0 {
+                put_job(&window, id, part, &loading_words(part));
+            } else if on {
+                put_job(&window, id, -1.0, end);
+            }
+        }
+        if was.replace(on) && !on {
+            launcher.refresh(&window);
+        }
+    });
+    std::mem::forget(cards);
+    fn offer(window: &MainWindow) {
+        let updates = window.global::<Updates>();
+        updates.set_version("Rubedo 9.9.9".into());
+        updates.set_state(UpdateState::Available);
+    }
+    offer(window);
+    window.global::<Updates>().set_offered(true);
+    window.global::<Updates>().on_dismissed(|| {});
+    let (weak, timer) = (window.as_weak(), Rc::new(Timer::default()));
+    window.global::<Updates>().on_accepted(move || {
+        let Some(window) = weak.upgrade() else { return };
+        let updates = window.global::<Updates>();
+        updates.set_progress(0.0);
+        updates.set_state(UpdateState::Loading);
+        updates.set_offered(true);
+        let (weak, begun) = (weak.clone(), std::time::Instant::now());
+        let own = Rc::downgrade(&timer);
+        timer.start(TimerMode::Repeated, Duration::from_millis(80), move || {
+            let (Some(window), Some(timer)) = (weak.upgrade(), own.upgrade()) else { return };
+            let updates = window.global::<Updates>();
+            let time = begun.elapsed().as_secs_f32();
+            // As a download goes: not evenly. At the end the file is put in its place.
+            updates.set_progress((time / 8.0 + (time * 1.9).sin() * 0.025).clamp(0.0, 1.0));
+            if time > 9.5 {
+                updates.set_offered(false);
+                if time > 10.0 {
+                    updates.set_state(UpdateState::None);
+                }
+                if time > 11.5 {
+                    timer.stop();
+                    offer(&window);
+                }
+            }
+        });
+    });
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -761,6 +972,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 mover.mouse(Some(slint::LogicalPosition::new(at.x, at.y)));
             }
             WindowEvent::CursorLeft { .. } => mover.mouse(None),
+            WindowEvent::Focused(true) => {
+                let weak = window.as_weak();
+                Timer::single_shot(Duration::ZERO, move || {
+                    if let Some(window) = weak.upgrade() {
+                        window.invoke_window_returned();
+                    }
+                });
+            }
             WindowEvent::HoveredFile(_) => window.set_drop_hover(true),
             WindowEvent::HoveredFileCancelled => window.set_drop_hover(false),
             _ => {}
@@ -772,7 +991,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         current_exe,
         catalog: RefCell::default(),
         recorded: RefCell::default(),
-        task: Timer::default(),
+        jobs: RefCell::default(),
+        jobs_timer: Timer::default(),
+        ended: RefCell::default(),
         catalog_task: Timer::default(),
         catalog_period: Timer::default(),
         toast_timer: Timer::default(),
@@ -800,18 +1021,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let owner = launcher.clone();
     window.on_follow(move || owner.follow());
+    let owner = launcher.clone();
+    window.on_told(move |text| owner.toast(text, true));
     let weak = window.as_weak();
     window.on_minimize_window(move || {
         if let Some(window) = weak.upgrade() {
             window.window().set_minimized(true);
         }
     });
-    let weak = window.as_weak();
+    let owner = launcher.clone();
     window.on_close_window(move || {
-        if let Some(window) = weak.upgrade() {
+        if owner.may_close()
+            && let Some(window) = owner.ui.upgrade()
+        {
             let _ = window.hide();
         }
     });
+    let owner = launcher.clone();
+    window.on_window_returned(move || owner.window_returned());
     let owner = launcher.clone();
     window.on_set_default(move || {
         if let Some(window) = owner.ui.upgrade() {
@@ -833,6 +1060,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     window.global::<Updates>().on_accepted(move || owner.update_launcher());
     let owner = launcher.clone();
     window.global::<Updates>().on_dismissed(move || owner.refuse_own_update());
+    #[cfg(feature = "dev")]
+    if std::env::args().any(|arg| arg == "--show-update") {
+        show_update(&launcher, &window);
+        launcher.toast(format!("Vision установлено. {NOT_TAKEN}"), true);
+    }
     let owner = launcher.clone();
     window.on_pick_catalog(move || {
         let Some(window) = owner.ui.upgrade() else { return };
@@ -894,11 +1126,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let owner = launcher.clone();
     window.window().on_close_requested(move || {
-        if owner.ui.upgrade().is_some_and(|window| window.get_working_id() != "" || window.get_updating_launcher()) {
-            slint::CloseRequestResponse::KeepWindowShown
-        } else {
-            slint::CloseRequestResponse::HideWindow
-        }
+        if owner.may_close() { slint::CloseRequestResponse::HideWindow } else { slint::CloseRequestResponse::KeepWindowShown }
     });
     if let Some(id) = uninstall {
         match install::installed_manifest(&launcher.root, &id) {

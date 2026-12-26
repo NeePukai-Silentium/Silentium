@@ -45,7 +45,7 @@ export global Look {
 export component Stage inherits Rectangle {
     // How long the scene goes until it begins again.
     in property <float> seconds: 12;
-    background: Look.bg;
+    // The field itself is the launcher's: it is there before the scene.
     border-radius: 12 * Look.unit;
     clip: true;
 }

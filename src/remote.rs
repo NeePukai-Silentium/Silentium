@@ -9,9 +9,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::catalog::{App, Catalog, newer};
+use crate::silentium::apps::{GITHUB, data_folder};
 use crate::{http, silentium};
 
-const OWNER: &str = "https://raw.githubusercontent.com/NeePukai-Silentium";
 const MAX_TEXT: u64 = 1024 * 1024;
 
 #[derive(Deserialize)]
@@ -39,17 +39,16 @@ fn release(repo: &str) -> io::Result<Value> {
     if let Some(file) = silentium::config::dev_file(&format!(r"..\..\..\_{repo}\tests\release.json")) {
         return Ok(serde_json::from_slice(&std::fs::read(file)?)?);
     }
-    Ok(serde_json::from_slice(&text(&format!("{OWNER}/{repo}/main/release.json"))?)?)
+    Ok(serde_json::from_slice(&text(&format!("{GITHUB}/{repo}/main/release.json"))?)?)
 }
 
 fn cache(name: &str) -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"Silentium\Launcher\cache").join(name))
+    Some(data_folder("Launcher")?.join("cache").join(name))
 }
 
 fn keep(name: &str, bytes: &[u8]) {
-    let Some(path) = cache(name) else { return };
-    if path.parent().is_some_and(|folder| std::fs::create_dir_all(folder).is_ok()) {
-        let _ = silentium::files::atomic_write(&path, bytes);
+    if let Some(path) = cache(name) {
+        let _ = silentium::files::keep(&path, bytes);
     }
 }
 
@@ -60,7 +59,7 @@ pub fn cached() -> Option<Catalog> {
 
 /// Reads all the repositories at once. An app whose own file can't be read now stays as it was last time.
 pub fn read() -> io::Result<Catalog> {
-    let list: List = serde_json::from_slice(&text(&format!("{OWNER}/Silentium/main/apps.json"))?)?;
+    let list: List = serde_json::from_slice(&text(&format!("{GITHUB}/Silentium/main/apps.json"))?)?;
     let (own, apps) = std::thread::scope(|scope| {
         let own = scope.spawn(|| release("Silentium"));
         let apps: Vec<_> = list.apps.iter().map(|place| (place, scope.spawn(|| release(&place.repo)))).collect();
@@ -76,7 +75,7 @@ pub fn read() -> io::Result<Catalog> {
                 Some(app) => app,
                 None => return known(&place.id),
             };
-            app["demo"] = format!("{OWNER}/{}/main/demo.slint", place.repo).into();
+            app["demo"] = format!("{GITHUB}/{}/main/demo.slint", place.repo).into();
             // One app with something wrong in it doesn't take the others along.
             serde_json::from_value::<App>(app.clone()).ok().map(|_| app)
         })
@@ -84,13 +83,27 @@ pub fn read() -> io::Result<Catalog> {
     let bytes = serde_json::to_vec(&json!({ "schema": 1, "apps": apps, "components": list.components, "silentium": own }))?;
     let catalog = Catalog::parse(&bytes)?;
     keep("catalog.json", &bytes);
+    // The page of an app keeps a place for its scene, so by then it is known whether there is one.
+    std::thread::scope(|scope| {
+        for app in &catalog.apps {
+            scope.spawn(|| demo(app));
+        }
+    });
     Ok(catalog)
+}
+
+fn demo_name(app: &App) -> String {
+    format!("demo-{}-{}.slint", app.id, app.package.version)
+}
+
+/// The scene read for this version before.
+pub fn kept_demo(app: &App) -> Option<String> {
+    std::fs::read_to_string(cache(&demo_name(app))?).ok()
 }
 
 /// The scene of an app: the one read for this version before, or from its repository.
 pub fn demo(app: &App) -> io::Result<String> {
-    let name = format!("demo-{}-{}.slint", app.id, app.package.version);
-    if let Some(text) = cache(&name).and_then(|path| std::fs::read_to_string(path).ok()) {
+    if let Some(text) = kept_demo(app) {
         return Ok(text);
     }
     if app.demo.is_empty() {
@@ -98,7 +111,7 @@ pub fn demo(app: &App) -> io::Result<String> {
     }
     let bytes = text(&app.demo)?;
     let text = String::from_utf8(bytes).map_err(io::Error::other)?;
-    keep(&name, text.as_bytes());
+    keep(&demo_name(app), text.as_bytes());
     Ok(text)
 }
 

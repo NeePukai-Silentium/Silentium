@@ -1,11 +1,15 @@
-import { Theme, Motion } from "../core/ui/theme.slint";
-import { Button, ButtonKind } from "../core/ui/components/button.slint";
+import { Theme } from "../core/ui/theme.slint";
+import { Button } from "../core/ui/components/button.slint";
 import { CheckBox } from "../core/ui/components/checkbox.slint";
 import { Grid } from "../core/ui/components/page.slint";
 import { ScrollArea } from "../core/ui/components/scroll-area.slint";
 import { TagChip } from "../core/ui/components/tag-chip.slint";
+import { Icon } from "../core/ui/components/icon.slint";
+import { SettingsNote } from "../core/ui/components/settings-page.slint";
+import { Icons } from "../core/ui/icons.slint";
 
-export struct Format { name: string, on: bool }
+// `held`: Windows lets only the user make the app the default program for it.
+export struct Format { name: string, on: bool, held: bool }
 // What the formats are chosen for: the app opens them on a double click, or only stands in their «Открыть с помощью».
 export enum FormatList { default-app, open-with }
 
@@ -61,9 +65,26 @@ export component FormatsChoice inherits VerticalLayout {
     }
 }
 
+// To the settings of Windows, where the user gives the app the formats that Windows holds.
+export component HeldButton inherits Button {
+    icon: Icons.external-link;
+    text: "Установить вручную";
+    tip: "Открыть параметры Windows";
+}
+
+// Room for the buttons and six whole rows.
+export global FormatsPickerSize {
+    out property <length> gap: Theme.unit * 2;
+    out property <length> row: Theme.control-height - Theme.unit * 2;
+    out property <length> height: Theme.control-height + Theme.unit * 3 + (root.row + root.gap) * 6 - root.gap;
+    // The note under them has its own room.
+    out property <length> note: root.row + root.gap;
+}
+
 // The formats of one list, to switch one by one or all at once.
 export component FormatsPicker inherits VerticalLayout {
     in property <[Format]> formats;
+    in property <string> note;
     callback toggled(index: int);
     callback all(on: bool);
 
@@ -75,8 +96,8 @@ export component FormatsPicker inherits VerticalLayout {
         Button { text: "Выключить все"; clicked => { root.all(false); } }
     }
     chips := ScrollArea {
-        property <length> gap: Theme.unit * 2;
-        property <length> row-height: Theme.control-height - Theme.unit * 2;
+        property <length> gap: FormatsPickerSize.gap;
+        property <length> row-height: FormatsPickerSize.row;
         property <length> room: self.width - Theme.scrollbar-width - self.content-gap;
         property <int> columns: Grid.columns(self.room, Theme.unit * 30, self.gap);
         property <length> cell: Grid.cell(self.room, self.columns, self.gap);
@@ -90,10 +111,26 @@ export component FormatsPicker inherits VerticalLayout {
             text: format.name;
             selected: format.on;
             checkable: true;
+            mark: format.held ? Icons.info : Icons.check;
+            mark-stays: format.held;
+            tone: format.held ? Theme.warning : Theme.accent-at(self.absolute-position.x, self.absolute-position.y);
             accessible-role: checkbox;
             accessible-label: format.name;
             accessible-checked: format.on;
             chosen => { root.toggled(index); }
+        }
+    }
+    if root.note != "": HorizontalLayout {
+        height: FormatsPickerSize.note - Theme.unit * 3;
+        spacing: Theme.unit * 2;
+        VerticalLayout {
+            alignment: start;
+            Icon { colorize: Theme.warning; source: Icons.info; }
+        }
+        SettingsNote {
+            horizontal-stretch: 1;
+            vertical-alignment: top;
+            text: root.note;
         }
     }
 }

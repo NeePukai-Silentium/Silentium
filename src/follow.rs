@@ -3,14 +3,14 @@
 //! notification opens the launcher.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use windows::Data::Xml::Dom::XmlDocument;
 use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
 use windows::core::HSTRING;
 
-use crate::silentium::{files, manifest::shown_version, registration};
+use crate::silentium::{apps::data_folder, files, manifest::shown_version, registration};
 use crate::{install, remote};
 
 /// The network may come later than the user; after the last try the next start of Windows has its turn.
@@ -53,8 +53,8 @@ pub fn check(root: &Path) {
     }
 }
 
-fn told_file() -> Option<std::path::PathBuf> {
-    Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"Silentium\Launcher\told-updates.json"))
+fn told_file() -> Option<PathBuf> {
+    Some(data_folder("Launcher")?.join("told-updates.json"))
 }
 
 /// One version is told of once, not with every start of the computer.
@@ -66,8 +66,7 @@ fn not_told(updates: &[(String, String)]) -> Vec<(String, String)> {
 
 fn tell(updates: &[(String, String)]) {
     if let (Some(file), Ok(bytes)) = (told_file(), serde_json::to_vec(updates)) {
-        let _ = file.parent().map(std::fs::create_dir_all);
-        let _ = files::atomic_write(&file, &bytes);
+        let _ = files::keep(&file, &bytes);
     }
 }
 
