@@ -1,67 +1,95 @@
-import { Theme } from "../core/ui/theme.slint";
+import { Theme, Motion } from "../core/ui/theme.slint";
 import { Button, ButtonKind } from "../core/ui/components/button.slint";
-import { MutedText } from "../core/ui/components/label.slint";
+import { CheckBox } from "../core/ui/components/checkbox.slint";
 import { Grid } from "../core/ui/components/page.slint";
 import { ScrollArea } from "../core/ui/components/scroll-area.slint";
 import { TagChip } from "../core/ui/components/tag-chip.slint";
 
 export struct Format { name: string, on: bool }
+// What the formats are chosen for: the app opens them on a double click, or only stands in their «Открыть с помощью».
+export enum FormatList { default-app, open-with }
 
-// What an app does with file types: which ones it offers to open, which it only stands beside in «Открыть с помощью»;
-// «Изменить» brings out the formats to switch them one by one or all at once.
-export component FormatsBlock inherits VerticalLayout {
-    in property <string> app-name;
+// A check box and what it is about: the formats in a few lines, with a link to choose them one by one.
+component FormatsLine inherits VerticalLayout {
+    in property <string> title;
+    in-out property <bool> on;
+    in property <string> names;
+    callback toggled(on: bool);
+    callback details();
+
+    CheckBox {
+        text: root.title;
+        checked <=> root.on;
+        toggled(on) => { root.toggled(on); }
+    }
+    HorizontalLayout {
+        // Under the words of the check box.
+        padding-left: Theme.icon-size + Theme.unit * 3;
+        StyledText {
+            text: @markdown("\{root.names} [Подробнее](formats)");
+            // Not the colors of a place, as elsewhere: here the size depends on the color, and the place on the size.
+            default-color: Theme.color.text-muted;
+            link-color: Theme.accent;
+            link-clicked => { root.details(); }
+        }
+    }
+}
+
+export component FormatsChoice inherits VerticalLayout {
+    in-out property <bool> default-on;
+    in property <string> default-names;
+    in-out property <bool> open-on;
+    in property <string> open-names;
+    callback toggled(list: FormatList, on: bool);
+    callback details(list: FormatList);
+
+    spacing: Theme.unit * 3;
+    alignment: start;
+    if root.default-names != "": FormatsLine {
+        title: "Назначить по умолчанию для:";
+        on <=> root.default-on;
+        names: root.default-names;
+        toggled(on) => { root.toggled(FormatList.default-app, on); }
+        details => { root.details(FormatList.default-app); }
+    }
+    if root.open-names != "": FormatsLine {
+        title: "Добавить пункт «Открыть с помощью» для:";
+        on <=> root.open-on;
+        names: root.open-names;
+        toggled(on) => { root.toggled(FormatList.open-with, on); }
+        details => { root.details(FormatList.open-with); }
+    }
+}
+
+// The formats of one list, to switch one by one or all at once.
+export component FormatsPicker inherits VerticalLayout {
     in property <[Format]> formats;
-    // The switched on ones in one line; empty when all are off.
-    in property <string> offered;
-    // Formats the app never offers itself for.
-    in property <string> beside;
-    in-out property <bool> editing;
-    // The formats scroll inside this height (a dialog); a page gives them all the room they need.
-    in property <length> chips-limit: 100000px;
     callback toggled(index: int);
     callback all(on: bool);
 
-    spacing: Theme.unit * 2;
-    alignment: start;
-
-    if root.formats.length > 0: Text {
-        text: root.offered != "" ? root.app-name + " предложит себя для файлов: " + root.offered + "."
-            : root.app-name + " ничего не берёт на себя: все форматы выключены.";
-        wrap: word-wrap;
-        color: (Theme.switching ? Theme.at(self.absolute-position.x, self.absolute-position.y).text : Theme.color.text);
-    }
-    if root.beside != "": MutedText {
-        text: "Только в меню «Открыть с помощью»: " + root.beside + ". Открывать их двойным кликом продолжит прежняя программа.";
-        wrap: word-wrap;
-    }
-    if root.formats.length > 0: MutedText {
-        text: "Если у формата уже есть программа, она останется, пока вы сами не выберете другую: Windows спросит при открытии файла.";
-        wrap: word-wrap;
-    }
-    if root.formats.length > 0: HorizontalLayout {
+    spacing: Theme.unit * 3;
+    HorizontalLayout {
         spacing: Theme.unit * 2;
         alignment: start;
-        Button { text: root.editing ? "Готово" : "Изменить"; clicked => { root.editing = !root.editing; } }
-        if root.editing: Button { kind: ButtonKind.ghost; text: "Включить все"; clicked => { root.all(true); } }
-        if root.editing: Button { kind: ButtonKind.ghost; text: "Выключить все"; clicked => { root.all(false); } }
+        Button { text: "Включить все"; clicked => { root.all(true); } }
+        Button { text: "Выключить все"; clicked => { root.all(false); } }
     }
-    if root.editing && root.formats.length > 0: chips := ScrollArea {
+    chips := ScrollArea {
         property <length> gap: Theme.unit * 2;
         property <length> row-height: Theme.control-height - Theme.unit * 2;
-        property <bool> limited: root.chips-limit < 10000px;
-        property <length> room: self.width - (self.limited ? Theme.scrollbar-width + self.content-gap : 0px);
-        property <int> columns: Grid.columns(self.room, Theme.unit * 28, self.gap);
+        property <length> room: self.width - Theme.scrollbar-width - self.content-gap;
+        property <int> columns: Grid.columns(self.room, Theme.unit * 30, self.gap);
         property <length> cell: Grid.cell(self.room, self.columns, self.gap);
+        vertical-stretch: 1;
         content-height: Grid.rows(root.formats.length, self.columns) * (self.row-height + self.gap) - self.gap;
-        height: min(self.content-height, root.chips-limit);
-        reserve-gutter: self.limited;
+        reserve-gutter: true;
         for format[index] in root.formats: TagChip {
             x: Grid.x(index, chips.columns, chips.cell, chips.gap);
             y: Grid.y(index, chips.columns, chips.row-height, chips.gap);
             width: chips.cell;
             text: format.name;
             selected: format.on;
+            checkable: true;
             accessible-role: checkbox;
             accessible-label: format.name;
             accessible-checked: format.on;

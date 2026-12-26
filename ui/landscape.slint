@@ -46,6 +46,8 @@ export global Landscape {
 
     // The bell of the updates sways with the grass under it, degrees.
     in property <int> bell-turn;
+    // And hops a little meanwhile: how much larger it is.
+    in property <float> bell-hop;
     pure callback bell(turn: int, solid: bool) -> image;
 
     pure callback hills(index: int, scale: float, colors: Scenery, prepared: bool) -> image;

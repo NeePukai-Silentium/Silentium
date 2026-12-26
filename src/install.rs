@@ -66,16 +66,14 @@ pub fn apply(root: &Path, base: Option<&Path>, catalog: &Catalog, app: &App) -> 
         restore(&stage, &previous, &target)?;
         return Err(error);
     }
-    let formats_off = installed.get(&app.id).map(|app| app.formats_off.clone()).unwrap_or_default();
-    installed.insert(
-        app.id.clone(),
-        apps::InstalledApp {
-            version: recorded_version(&manifest.version),
-            exe: Path::new(&manifest.name).join(manifest.exe),
-            provides: manifest.provides,
-            formats_off,
-        },
-    );
+    let entry = apps::InstalledApp {
+        version: recorded_version(&manifest.version),
+        exe: Path::new(&manifest.name).join(manifest.exe),
+        provides: manifest.provides,
+        ..Default::default()
+    };
+    let entry = entry.with_choice_of(installed.get(&app.id));
+    installed.insert(app.id.clone(), entry);
     if let Err(error) = write_records(&root, &installed) {
         if let Err(rollback) = fs::rename(&target, &prepared) {
             stage.keep.set(true);
@@ -183,7 +181,7 @@ pub fn discover(root: &Path) -> io::Result<apps::InstalledApps> {
             version: crate::silentium::install_self::recorded_version(&manifest.version),
             exe: Path::new(&manifest.name).join(&manifest.exe),
             provides: manifest.provides,
-            formats_off: Vec::new(),
+            ..Default::default()
         });
     }
     write_records(&root, &installed)?;
@@ -199,26 +197,25 @@ pub fn adopt(root: &Path, exe: &Path) -> io::Result<Manifest> {
     let own = root.join(&manifest.name).join(&manifest.exe);
     let recorded = if own.canonicalize().ok().as_deref() == Some(exe.as_path()) { Path::new(&manifest.name).join(&manifest.exe) } else { exe };
     let mut installed = records(&root)?;
-    let formats_off = installed.get(&manifest.id).map(|app| app.formats_off.clone()).unwrap_or_default();
-    installed.insert(
-        manifest.id.clone(),
-        apps::InstalledApp {
-            version: crate::silentium::install_self::recorded_version(&manifest.version),
-            exe: recorded,
-            provides: manifest.provides.clone(),
-            formats_off,
-        },
-    );
+    let entry = apps::InstalledApp {
+        version: recorded_version(&manifest.version),
+        exe: recorded,
+        provides: manifest.provides.clone(),
+        ..Default::default()
+    };
+    let entry = entry.with_choice_of(installed.get(&manifest.id));
+    installed.insert(manifest.id.clone(), entry);
     write_records(&root, &installed)?;
     Ok(manifest)
 }
 
-/// The formats of an installed app the user turned off.
-pub fn turn_off_formats(root: &Path, id: &str, off: Vec<String>) -> io::Result<()> {
+/// The formats of an installed app the user turned off (`InstalledApp`).
+pub fn turn_off_formats(root: &Path, id: &str, off: Vec<String>, open_with_off: Vec<String>) -> io::Result<()> {
     let (root, _lock) = locked(root)?;
     let mut installed = records(&root)?;
     let app = installed.get_mut(id).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Приложение не установлено"))?;
     app.formats_off = off;
+    app.open_with_off = open_with_off;
     write_records(&root, &installed)
 }
 

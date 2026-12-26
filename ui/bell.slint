@@ -13,8 +13,9 @@ export component FollowBell inherits Rectangle {
     // One for the ring just sent out, zero when there is none to send.
     property <float> ring: root.on ? 1 : 0;
     animate ring { duration: root.on ? Theme.anim * 5 : 0ms; easing: ease-out; }
-    // In steps: the glow is redrawn no oftener than the eye sees it.
-    property <float> breath: round((0.5 + 0.5 * sin(Landscape.seconds * 105deg)) * 24) / 24;
+    // The glow: a quick rise and a slow fall. In steps: it is redrawn no oftener than the eye sees it.
+    property <float> beat: mod(Landscape.seconds, 2.2) / 2.2;
+    property <float> breath: round((root.beat < 0.3 ? 0.5 - 0.5 * cos(root.beat / 0.3 * 180deg) : 0.5 + 0.5 * cos((root.beat - 0.3) / 0.7 * 180deg)) * 24) / 24;
     property <color> accent: Theme.accent-at(self.absolute-position.x, self.absolute-position.y);
 
     width: row.preferred-width;
@@ -25,11 +26,11 @@ export component FollowBell inherits Rectangle {
 
     Image {
         x: mark.x + mark.width / 2 - self.width / 2;
-        width: root.height * 1.7;
+        width: root.height * (1.5 + (Landscape.alive ? 0.4 * root.breath : 0.2));
         height: self.width;
         source: @image-url("../assets/glow.svg");
         colorize: root.accent;
-        opacity: root.on ? 0 : Landscape.alive ? 0.12 + 0.3 * root.breath : 0.25;
+        opacity: root.on ? 0 : Landscape.alive ? 0.08 + 0.62 * root.breath : 0.3;
         visible: self.opacity > 0;
         animate opacity { duration: root.on ? Theme.anim-long : 0ms; }
     }
@@ -47,8 +48,10 @@ export component FollowBell inherits Rectangle {
         width: root.bell;
         height: root.bell;
         Icon {
-            width: root.bell;
-            height: root.bell;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: root.bell * 4 / 3 * (root.on ? 1 : 1 + Landscape.bell-hop);
+            height: self.width;
             source: Landscape.bell(root.on ? 0 : Landscape.bell-turn, root.on);
             colorize: root.on ? root.accent : (Theme.switching ? Theme.at(self.absolute-position.x, self.absolute-position.y).text : Theme.color.text);
             animate colorize { duration: Theme.anim-long; easing: Motion.easing; }
@@ -69,9 +72,10 @@ export component FollowBell inherits Rectangle {
     }
     Hint {
         hovered: touch.has-hover;
-        text: "Silentium один раз проверит обновления при запуске Windows и сообщит, если вышла новая версия. Окно не откроется, в фоне ничего не останется.";
+        text: "Проверять обновления при запуске Windows";
         anchor-x: root.absolute-position.x + root.width / 2;
-        anchor-y: root.absolute-position.y;
+        // The bubble has no room under the bell and stands just over it.
+        anchor-y: root.absolute-position.y + Theme.unit * 6;
     }
     accessible-role: checkbox;
     accessible-label: "Следить за обновлениями";

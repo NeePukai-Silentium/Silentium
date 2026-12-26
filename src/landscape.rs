@@ -37,11 +37,9 @@ const WIND_LENGTH: f32 = 900.0;
 /// The grass bends in points this far apart, the blades between them follow both.
 const NODE: f32 = 12.0;
 const FLOWER: f32 = 34.0;
-/// From the heart of a flower of the usual size to the ends of its petals.
-const PETALS: f32 = 6.0;
-/// How far the wind draws a flower to the side and how much it turns it.
-const SLANT: f32 = 0.495;
-const TURN: f32 = 0.22;
+/// How far the wind slants a flower and how much it turns it, both about its heart.
+const SLANT: f32 = 0.36;
+const TURN: f32 = 0.16;
 /// How near the mouse has to pass.
 const REACH: f32 = 44.0;
 
@@ -455,6 +453,12 @@ impl Meadow {
         self.now = None;
     }
 
+    /// How strongly the bell of the updates rings: at once when the gust comes to it, then dying away.
+    fn ring(&self) -> f32 {
+        let after = self.gust.map_or(0.0, |time| time - (WIND_START + BELL) / WIND_SPEED + 0.3);
+        if after > 0.0 { (after / 0.15).min(1.0) * (-after / 1.1).exp() } else { 0.0 }
+    }
+
     fn wind(&self, x: f32) -> f32 {
         self.gust.map_or(0.0, |time| bend(time, x))
     }
@@ -481,8 +485,7 @@ impl Meadow {
         flowers.sort_by(|a, b| a.1.1.total_cmp(&b.1.1));
         for (index, ([x, y], _, size)) in flowers {
             let lean = (self.wind(x) + self.flowers[index as usize].at).clamp(-1.3, 1.3);
-            // Its lower edge stays where it is, the upper one goes with the wind.
-            canvas.slant = [lean * SLANT, y + PETALS * size];
+            canvas.slant = [lean * SLANT, y];
             let color = petals[(chance(index * 11 + 505) * 2.999) as usize];
             let turn = chance(index * 11 + 507) * 6.0 + lean * TURN;
             for k in 0..6 {
@@ -671,11 +674,13 @@ impl Mover {
 /// Where the bell of the updates hangs, from the left edge.
 const BELL: f32 = 40.0;
 
-/// The bell turned about its top. Filled when it is switched on.
+/// The bell turned about its top, in a picture a third larger than the icon: turned, it reaches over its edges. Filled
+/// when it is switched on.
 fn bell(turn: i32, solid: bool) -> Image {
     const FILE: &str = include_str!("../assets/bell.svg");
     let turned = format!(r#"<g transform="rotate({turn} 12 3)" fill="{}">"#, if solid { "currentColor" } else { "none" });
-    let text = FILE.replacen("stroke-linejoin=\"round\">", &format!("stroke-linejoin=\"round\">{turned}"), 1).replace("</svg>", "</g></svg>");
+    let roomy = FILE.replacen(r#"width="24" height="24" viewBox="0 0 24 24""#, r#"width="32" height="32" viewBox="-4 -4 32 32""#, 1);
+    let text = roomy.replacen("stroke-linejoin=\"round\">", &format!("stroke-linejoin=\"round\">{turned}"), 1).replace("</svg>", "</g></svg>");
     Image::load_from_svg_data(text.as_bytes()).unwrap_or_default()
 }
 
@@ -779,8 +784,11 @@ pub fn connect(window: &MainWindow) -> Mover {
         meadow.width = crate::app_theme::frame_area(&window)[2];
         let moved = meadow.step(now as f32 / 1000.0);
         let calm = meadow.calm();
-        let turn = if calm { 0.0 } else { meadow.wind(BELL) * (11.0 + 9.0 * (now as f32 / 130.0).sin()) };
-        window.global::<Landscape>().set_bell_turn(turn.round() as i32);
+        // It rings: quick swings to both sides, and a hop at the end of each.
+        let wind = if calm { 0.0 } else { meadow.ring() };
+        let swing = (now as f32 / 55.0).sin();
+        window.global::<Landscape>().set_bell_turn((wind * 28.0 * swing).round() as i32);
+        window.global::<Landscape>().set_bell_hop((wind * swing.abs() * 22.0).round() / 100.0);
         if calm {
             meadow.stop();
         }

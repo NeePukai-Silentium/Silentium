@@ -10,6 +10,8 @@ export component TagChip {
     in property <image> icon;
     in property <bool> selected;
     in property <bool> removable;
+    // A check mark stands before the text while the pill is selected; its place is kept, so nothing moves.
+    in property <bool> checkable;
     callback clicked;
     callback removed;
     // Enter or Space while the chip has keyboard focus (and a click, like `clicked`).
@@ -17,6 +19,7 @@ export component TagChip {
     // Width of everything around the text (paddings, icon, counter gap, cross): text width + this = chip width.
     out property <length> chrome-width: Theme.unit * 3 + (root.removable ? Theme.unit : Theme.unit * 3)
         + (root.icon.width > 0 ? Theme.icon-size * 0.7 + Theme.unit * 2 : 0px)
+        + (root.checkable ? Theme.icon-size * 0.7 + Theme.unit * 2 : 0px)
         + (root.removable ? root.height - Theme.unit * 2 + Theme.unit * 2 : 0px);
 
     height: Theme.control-height - Theme.unit * 2;
@@ -45,6 +48,15 @@ export component TagChip {
         padding-left: Theme.unit * 3;
         padding-right: root.removable ? Theme.unit : Theme.unit * 3;
         spacing: Theme.unit * 2;
+        if root.checkable: Icon {
+            width: Theme.icon-size * 0.7;
+            height: self.width;
+            y: (parent.height - self.height) / 2;
+            source: Icons.check;
+            colorize: Theme.accent-at(self.absolute-position.x, self.absolute-position.y);
+            opacity: root.selected ? 1 : 0;
+            animate opacity { duration: Theme.anim; easing: Motion.easing; }
+        }
         if root.icon.width > 0: Icon {
             width: Theme.icon-size * 0.7;
             height: self.width;

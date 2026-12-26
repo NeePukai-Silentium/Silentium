@@ -35,6 +35,10 @@ fn text(url: &str) -> io::Result<Vec<u8>> {
 }
 
 fn release(repo: &str) -> io::Result<Value> {
+    // A check of the development build: the app tells of the version in this file instead, as it does itself (`update.rs`).
+    if let Some(file) = silentium::config::dev_file(&format!(r"..\..\..\_{repo}\tests\release.json")) {
+        return Ok(serde_json::from_slice(&std::fs::read(file)?)?);
+    }
     Ok(serde_json::from_slice(&text(&format!("{OWNER}/{repo}/main/release.json"))?)?)
 }
 

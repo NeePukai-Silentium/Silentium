@@ -21,11 +21,12 @@ const PLAYER: &str = r#"
 import { Look } from "demo-kit.slint";
 import { Demo } from "demo.slint";
 export { Look }
-export component Player inherits Rectangle {
+// A window: only that gets the size of the place it is embedded in.
+export component Player inherits Window {
+    background: transparent;
     property <duration> last;
-    clip: true;
-    changed width => { Look.u = root.width / 800; }
-    init => { Look.u = root.width / 800; }
+    changed width => { Look.u = root.width / 800px; }
+    init => { Look.u = root.width / 800px; }
     demo := Demo { width: parent.width; height: parent.height; }
     Timer {
         interval: 16ms;
@@ -170,6 +171,7 @@ import { Look } from "demo-kit.slint";
 import { Demo } from "demo.slint";
 export { Look }
 export component Shot inherits Window {
+    background: Look.bg;
     width: 800px;
     height: 450px;
     out property <float> seconds: demo.seconds;

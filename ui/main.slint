@@ -7,7 +7,7 @@ import { WindowFrame } from "../core/ui/window-frame.slint";
 import { Button, ButtonKind } from "../core/ui/components/button.slint";
 import { IconButton } from "../core/ui/components/icon-button.slint";
 import { Dialog } from "../core/ui/components/dialog.slint";
-import { AnimatedCard, PageFrame, SectionTitle, Grid } from "../core/ui/components/page.slint";
+import { AnimatedCard, Card, PageFrame, SectionTitle, Grid } from "../core/ui/components/page.slint";
 import { PageScrollArea } from "../core/ui/components/scroll-area.slint";
 import { CheckBox } from "../core/ui/components/checkbox.slint";
 import { MutedText } from "../core/ui/components/label.slint";
@@ -19,13 +19,14 @@ import { ThemePicker, ThemeChoice, ThemeCard } from "../core/ui/components/theme
 
 import { Updates, UpdateState, UpdateOffer, UpdateCard } from "../core/ui/components/updates.slint";
 import { FollowBell } from "bell.slint";
-import { FormatsBlock, Format } from "formats.slint";
+import { FormatsChoice, FormatsPicker, FormatList, Format } from "formats.slint";
 import { LandscapeView, Landscape, Scenery, CloudSpot } from "landscape.slint";
 
-export { Theme, Palette, Accent, Icons, ThemeChoice, ThemeCard, Landscape, Scenery, CloudSpot, Updates, UpdateState }
+export { Theme, Palette, Accent, Icons, ThemeChoice, ThemeCard, Landscape, Scenery, CloudSpot, Updates, UpdateState, FormatList }
 export enum AppAction { install, update, launch }
 export enum Page { apps, details, settings }
-export struct Listing { id: string, name: string, initial: string, tagline: string, state: string, action: AppAction, installed: bool, external: bool }
+// `brief`: the version alone, for a card; `state`: in words.
+export struct Listing { id: string, name: string, initial: string, tagline: string, brief: string, state: string, action: AppAction, installed: bool, external: bool }
 
 // The icon of an app (`core\icons\apps\<id>.svg`); an app without one gets its letter in the accent circle.
 component AppMark inherits Rectangle {
@@ -64,10 +65,11 @@ component AppMark inherits Rectangle {
 }
 
 // A few short points under a title.
-component PointsCard inherits AnimatedCard {
+component PointsCard inherits Card {
     in property <string> title;
     in property <[string]> points;
     VerticalLayout {
+        alignment: start;
         padding: Theme.unit * 4;
         spacing: Theme.unit * 2;
         SectionTitle { text: root.title; }
@@ -123,6 +125,7 @@ component AppCard inherits Rectangle {
             spacing: Theme.unit * 3;
             AppMark { id: root.app.id; letter: root.app.initial; }
             VerticalLayout {
+                horizontal-stretch: 1;
                 alignment: center;
                 Text {
                     text: root.app.name;
@@ -131,8 +134,18 @@ component AppCard inherits Rectangle {
                     color: (Theme.switching ? Theme.at(self.absolute-position.x, self.absolute-position.y).text : Theme.color.text);
                 }
                 MutedText {
-                    text: root.app.state;
+                    text: root.app.brief;
                     overflow: elide;
+                }
+            }
+            VerticalLayout {
+                alignment: start;
+                IconButton {
+                    icon: root.action-icon(root.app.action);
+                    primary: true;
+                    label: root.action-label(root.app.action);
+                    enabled: !root.locked && !root.busy;
+                    clicked => { root.act(); }
                 }
             }
         }
@@ -144,25 +157,13 @@ component AppCard inherits Rectangle {
             vertical-alignment: top;
             color: (Theme.switching ? Theme.at(self.absolute-position.x, self.absolute-position.y).text : Theme.color.text);
         }
-        HorizontalLayout {
-            spacing: Theme.unit * 3;
-            Rectangle {
-                horizontal-stretch: 1;
-                if root.busy: ProgressBar {
-                    y: (parent.height - self.height) / 2;
-                    width: parent.width;
-                    indeterminate: true;
-                    phase: mod(animation-tick() / 1.4s, 1);
-                }
-            }
-            IconButton {
-                icon: root.action-icon(root.app.action);
-                primary: true;
-                label: root.action-label(root.app.action);
-                enabled: !root.locked && !root.busy;
-                clicked => { root.act(); }
-            }
-        }
+    }
+    if root.busy: ProgressBar {
+        x: Theme.unit * 4;
+        y: parent.height - self.height - Theme.unit * 2;
+        width: parent.width - Theme.unit * 8;
+        indeterminate: true;
+        phase: mod(animation-tick() / 1.4s, 1);
     }
 }
 
@@ -199,13 +200,18 @@ export component MainWindow inherits Window {
     callback follow();
     // The catalog for checks is only in a development build.
     in property <bool> testing;
-    // The file types of the selected app (FormatsBlock).
+    // The file types of the selected app (FormatsChoice), and those of one list while they are chosen.
+    in-out property <bool> default-on;
+    in property <string> default-names;
+    in-out property <bool> open-on;
+    in property <string> open-names;
     in property <[Format]> formats;
-    in property <string> formats-offered;
-    in property <string> formats-beside;
-    property <bool> formats-editing;
-    // The question before an app is installed: what it will offer to open.
+    // The question before an app is installed. The formats are chosen in the same window: over the question, or alone
+    // for the page of an app.
     in-out property <bool> install-ask;
+    in-out property <bool> formats-picking;
+    property <bool> formats-alone;
+    property <FormatList> formats-list;
     in property <bool> loading;
     // The id of the app being installed, updated or removed; empty when nothing is.
     in property <string> working-id;
@@ -229,9 +235,21 @@ export component MainWindow inherits Window {
     callback primary(string);
     callback uninstall();
     callback install();
+    callback formats-switched(FormatList, bool);
+    callback formats-opened(FormatList);
     callback format-toggled(int);
     callback formats-all(bool);
-    changed selected => { root.formats-editing = false; }
+    callback formats-accepted(FormatList);
+    function pick-formats(list: FormatList) {
+        root.formats-list = list;
+        root.formats-opened(list);
+        root.formats-picking = true;
+        root.formats-alone = !root.install-ask;
+    }
+    // Back to the question, or away with the window when there was none.
+    function leave-formats() {
+        if root.formats-alone { root.formats-alone = false; } else { root.formats-picking = false; }
+    }
     callback filter-changed();
     callback close-window();
     callback set-default();
@@ -268,6 +286,10 @@ export component MainWindow inherits Window {
                 key-pressed(event) => {
                     if event.text != Key.Escape { return reject; }
                     if root.confirm || root.uninstall-only { return reject; }
+                    if root.formats-alone || (root.install-ask && root.formats-picking) {
+                        root.leave-formats();
+                        return accept;
+                    }
                     if root.install-ask {
                         root.install-ask = false;
                         return accept;
@@ -334,7 +356,8 @@ export component MainWindow inherits Window {
                                     property <length> gap: Theme.unit * 3;
                                     property <int> columns: Grid.columns(self.width, Theme.unit * 66, self.gap);
                                     property <length> cell: Grid.cell(self.width, self.columns, self.gap);
-                                    property <length> row-height: Theme.unit * 38;
+                                    // The mark and three lines of words.
+                                    property <length> row-height: Theme.unit * 34;
                                     height: max(0px, Grid.rows(root.apps.length, self.columns) * (self.row-height + self.gap) - self.gap);
                                     for app[index] in root.apps: AppCard {
                                         x: Grid.x(index, grid.columns, grid.cell, grid.gap);
@@ -362,6 +385,7 @@ export component MainWindow inherits Window {
                             height: parent.height;
                             content-height: details.preferred-height;
                             details := VerticalLayout {
+                                property <bool> wide: root.scenarios.length > 0 && root.features.length > 0 && root.width - Theme.scrollbar-gutter - root.side * 2 >= Theme.unit * 150;
                                 width: parent.width;
                                 height: self.preferred-height;
                                 padding-left: root.side;
@@ -429,21 +453,26 @@ export component MainWindow inherits Window {
                                     }
                                 }
                                 if root.selected.action == AppAction.update && root.notes.length > 0: PointsCard { title: "Что нового"; points: root.notes; }
-                                if root.scenarios.length > 0: PointsCard { title: "Для чего"; points: root.scenarios; }
-                                if root.features.length > 0: PointsCard { title: "Что умеет"; points: root.features; }
-                                if root.formats.length > 0 || root.formats-beside != "": AnimatedCard {
+                                if details.wide: HorizontalLayout {
+                                    spacing: Theme.unit * 4;
+                                    // Of the same width whatever is in them.
+                                    PointsCard { horizontal-stretch: 1; min-width: 1px; preferred-width: 1px; title: "Для чего"; points: root.scenarios; }
+                                    PointsCard { horizontal-stretch: 1; min-width: 1px; preferred-width: 1px; title: "Что умеет"; points: root.features; }
+                                }
+                                if !details.wide && root.scenarios.length > 0: PointsCard { title: "Для чего"; points: root.scenarios; }
+                                if !details.wide && root.features.length > 0: PointsCard { title: "Что умеет"; points: root.features; }
+                                if root.default-names != "" || root.open-names != "": AnimatedCard {
                                     VerticalLayout {
                                         padding: Theme.unit * 4;
                                         spacing: Theme.unit * 2;
                                         SectionTitle { text: "Форматы файлов"; }
-                                        FormatsBlock {
-                                            app-name: root.selected.name;
-                                            formats: root.formats;
-                                            offered: root.formats-offered;
-                                            beside: root.formats-beside;
-                                            editing <=> root.formats-editing;
-                                            toggled(index) => { root.format-toggled(index); }
-                                            all(on) => { root.formats-all(on); }
+                                        FormatsChoice {
+                                            default-on <=> root.default-on;
+                                            default-names: root.default-names;
+                                            open-on <=> root.open-on;
+                                            open-names: root.open-names;
+                                            toggled(list, on) => { root.formats-switched(list, on); }
+                                            details(list) => { root.pick-formats(list); }
                                         }
                                     }
                                 }
@@ -493,10 +522,6 @@ export component MainWindow inherits Window {
                             }
                         }
                         UpdateCard { app-name: "Silentium"; }
-                        SettingsCard {
-                            title: "О программе";
-                            SettingsNote { text: "Интерфейс работает на Slint (slint.dev). Лицензии сторонних библиотек, шрифтов и значков — в файле THIRD-PARTY.md репозитория программы на GitHub."; }
-                        }
                     }
                 }
             }
@@ -576,28 +601,54 @@ export component MainWindow inherits Window {
             install-dialog := Dialog {
                 width: parent.width;
                 height: parent.height;
-                shown: root.install-ask;
-                title: "Установить " + root.selected.name + "?";
+                shown: root.install-ask || root.formats-alone;
+                title: !root.formats-picking ? "Установить " + root.selected.name + "?"
+                    : root.formats-list == FormatList.default-app ? "Назначить по умолчанию для" : "Пункт «Открыть с помощью» для";
                 card-width: Theme.control-height * 17;
-                dismissed => { root.install-ask = false; }
-                FormatsBlock {
-                    app-name: root.selected.name;
-                    formats: root.formats;
-                    offered: root.formats-offered;
-                    beside: root.formats-beside;
-                    editing <=> root.formats-editing;
-                    chips-limit: max(Theme.control-height * 2, install-dialog.body-height-limit - Theme.control-height * 9);
-                    toggled(index) => { root.format-toggled(index); }
-                    all(on) => { root.formats-all(on); }
+                dismissed => { root.install-ask = false; root.formats-alone = false; }
+                // As high with the formats as with the question.
+                Rectangle {
+                    height: min(max(question.preferred-height, Theme.control-height * 7), max(Theme.control-height * 4, install-dialog.body-height-limit - Theme.control-height * 2));
+                    clip: true;
+                    question := FormatsChoice {
+                        y: 0;
+                        width: parent.width;
+                        height: self.preferred-height;
+                        visible: !root.formats-picking;
+                        default-on <=> root.default-on;
+                        default-names: root.default-names;
+                        open-on <=> root.open-on;
+                        open-names: root.open-names;
+                        toggled(list, on) => { root.formats-switched(list, on); }
+                        details(list) => { root.pick-formats(list); }
+                    }
+                    if root.formats-picking: FormatsPicker {
+                        width: parent.width;
+                        height: parent.height;
+                        formats: root.formats;
+                        toggled(index) => { root.format-toggled(index); }
+                        all(on) => { root.formats-all(on); }
+                    }
                 }
                 HorizontalLayout {
                     spacing: Theme.unit * 2;
                     alignment: end;
-                    Button { text: "Отмена"; clicked => { root.install-ask = false; } }
+                    Button {
+                        text: "Отмена";
+                        clicked => { if root.formats-picking { root.leave-formats(); } else { root.install-ask = false; } }
+                    }
                     Button {
                         kind: ButtonKind.primary;
-                        text: "Установить";
-                        clicked => { root.install-ask = false; root.install(); }
+                        text: root.formats-picking ? "Принять" : "Установить";
+                        clicked => {
+                            if root.formats-picking {
+                                root.formats-accepted(root.formats-list);
+                                root.leave-formats();
+                            } else {
+                                root.install-ask = false;
+                                root.install();
+                            }
+                        }
                     }
                 }
             }

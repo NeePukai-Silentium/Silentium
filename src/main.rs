@@ -40,6 +40,51 @@ slint::include_modules!();
 
 const APP_NAME: &str = "Silentium";
 
+/// What the user chose about the files of an app: a check box for each list, and what is switched off in it.
+#[derive(Clone)]
+struct FormatsChoice {
+    default_on: bool,
+    default_off: Vec<String>,
+    open_on: bool,
+    open_off: Vec<String>,
+}
+
+impl Default for FormatsChoice {
+    fn default() -> Self {
+        Self { default_on: true, default_off: Vec::new(), open_on: true, open_off: Vec::new() }
+    }
+}
+
+impl FormatsChoice {
+    /// The app is the default program for these.
+    fn default_for(&self, formats: &FormatsOf) -> Vec<String> {
+        formats.offered.iter().filter(|ext| self.default_on && !self.default_off.contains(ext)).cloned().collect()
+    }
+
+    /// The two lists of its record (`InstalledApp`).
+    fn turned_off(&self, formats: &FormatsOf) -> (Vec<String>, Vec<String>) {
+        let default = self.default_for(formats);
+        let open_off: Vec<String> = formats.all.iter().filter(|ext| !self.open_on || self.open_off.contains(ext)).cloned().collect();
+        let off = formats.all.iter().filter(|ext| if formats.offered.contains(ext) { !default.contains(ext) } else { open_off.contains(ext) });
+        (off.cloned().collect(), open_off)
+    }
+}
+
+/// The formats of an app: those it may be the default program for, and all of them, the others first.
+struct FormatsOf {
+    offered: Vec<String>,
+    all: Vec<String>,
+}
+
+impl FormatsOf {
+    fn new(groups: &[catalog::FileType]) -> Self {
+        let offered = silentium::manifest::extensions(groups, true, &[]);
+        let mut all = silentium::manifest::extensions(groups, false, &[]);
+        all.extend(offered.iter().cloned());
+        Self { offered, all }
+    }
+}
+
 struct Launcher {
     ui: slint::Weak<MainWindow>,
     root: PathBuf,
@@ -50,9 +95,9 @@ struct Launcher {
     catalog_task: Timer,
     catalog_period: Timer,
     toast_timer: Timer,
-    /// The file types on the screen, and those switched off for apps that aren't installed yet.
+    /// The list of formats that is being chosen, and what was chosen for apps that aren't installed yet.
     formats: Rc<VecModel<Format>>,
-    formats_off: RefCell<HashMap<String, Vec<String>>>,
+    chosen: RefCell<HashMap<String, FormatsChoice>>,
     online: Cell<bool>,
     native_registration: bool,
     demo: Rc<demo::Demo>,
@@ -141,6 +186,19 @@ impl Launcher {
             Some(entry) => format!("Установлено · {}", shown_version(&entry.version)),
             None => shown_version(&app.package.version),
         };
+        let brief = match installed {
+            Some(entry) if priority == 0 => {
+                let (old, new) = (shown_version(&entry.version), shown_version(&app.package.version));
+                // The stage is said once when it is the same.
+                let new = match (old.split_once(' '), new.split_once(' ')) {
+                    (Some((before, _)), Some((after, number))) if before == after => number.to_string(),
+                    _ => new,
+                };
+                format!("{old} → {new}")
+            }
+            Some(entry) => shown_version(&entry.version),
+            None => shown_version(&app.package.version),
+        };
         let action = [AppAction::Update, AppAction::Launch, AppAction::Install][priority as usize];
         (
             priority,
@@ -149,6 +207,7 @@ impl Launcher {
                 name: app.name.as_str().into(),
                 initial: app.name.chars().next().map(String::from).unwrap_or_default().into(),
                 tagline: app.tagline.as_str().into(),
+                brief: brief.into(),
                 state: state.into(),
                 action,
                 installed: installed.is_some(),
@@ -225,70 +284,136 @@ impl Launcher {
         }
     }
 
-    /// The app's file types as they are chosen now: for an installed app by its own manifest and record.
-    fn show_formats(&self, window: &MainWindow, app: &App) {
+    /// The app's formats and what is chosen about them. For an installed app the check marks say which program Windows
+    /// really opens the files with.
+    fn formats_of(&self, app: &App) -> (FormatsOf, FormatsChoice) {
         let manifest = self.is_installed(&app.id).then(|| install::installed_manifest(&self.root, &app.id).ok()).flatten();
-        let groups = manifest.as_ref().map_or(&app.file_types, |manifest| &manifest.file_types);
-        let off = match manifest {
-            Some(_) => self.recorded.borrow().get(&app.id).map(|entry| entry.formats_off.clone()),
-            None => self.formats_off.borrow().get(&app.id).cloned(),
+        let Some(manifest) = manifest else {
+            return (FormatsOf::new(&app.file_types), self.chosen.borrow().get(&app.id).cloned().unwrap_or_default());
+        };
+        let formats = FormatsOf::new(&manifest.file_types);
+        let records = self.recorded.borrow();
+        let (off, open_off) = records.get(&app.id).map(|entry| (&entry.formats_off[..], &entry.open_with_off[..])).unwrap_or_default();
+        let is_default = |ext: &String| if self.native_registration { registration::is_default(&manifest, ext) } else { !off.contains(ext) };
+        let mut choice = FormatsChoice {
+            default_on: true,
+            default_off: formats.offered.iter().filter(|ext| !is_default(ext)).cloned().collect(),
+            open_on: true,
+            open_off: formats.all.iter().filter(|ext| open_off.contains(ext) || (off.contains(ext) && !formats.offered.contains(ext))).cloned().collect(),
+        };
+        // With nothing left the box is off, and switched on again it takes them all.
+        if choice.default_off.len() == formats.offered.len() {
+            (choice.default_on, choice.default_off) = (false, Vec::new());
         }
-        .unwrap_or_default();
-        let formats: Vec<Format> = silentium::manifest::extensions(groups, true, &[])
-            .into_iter()
-            .map(|name| Format { on: !off.contains(&name), name: name.into() })
-            .collect();
-        if self.formats.iter().ne(formats.iter().cloned()) {
-            self.formats.set_vec(formats);
+        if choice.open_off.len() == formats.all.len() {
+            (choice.open_on, choice.open_off) = (false, Vec::new());
         }
-        window.set_formats_beside(silentium::manifest::extensions(groups, false, &[]).join(", ").into());
-        self.formats_changed(window);
+        (formats, choice)
     }
 
-    fn formats_changed(&self, window: &MainWindow) {
+    fn show_formats(&self, window: &MainWindow, app: &App) {
         const NAMED: usize = 16;
-        let on: Vec<SharedString> = self.formats.iter().filter(|format| format.on).map(|format| format.name).collect();
-        let mut text = on.iter().take(NAMED).map(SharedString::as_str).collect::<Vec<_>>().join(", ");
-        if on.len() > NAMED {
-            text += &format!(" и ещё {}", on.len() - NAMED);
-        }
-        window.set_formats_offered(text.into());
-        window.set_default_available(self.native_registration && self.is_installed(&window.get_selected().id) && !on.is_empty());
+        let (formats, choice) = self.formats_of(app);
+        let names = |all: &[String], off: &[String]| -> SharedString {
+            let on: Vec<&str> = all.iter().filter(|ext| !off.contains(ext)).map(String::as_str).collect();
+            match on.len() {
+                0 => String::new(),
+                count if count > NAMED + 1 => format!("{} и ещё {}.", on[..NAMED].join(", "), count - NAMED),
+                _ => format!("{}.", on.join(", ")),
+            }
+            .into()
+        };
+        window.set_default_on(choice.default_on);
+        window.set_default_names(names(&formats.offered, &choice.default_off));
+        window.set_open_on(choice.open_on);
+        window.set_open_names(names(&formats.all, &choice.open_off));
+        let records = self.recorded.borrow();
+        let offers = records.get(&app.id).is_some_and(|entry| formats.offered.iter().any(|ext| !entry.formats_off.contains(ext)));
+        window.set_default_available(self.native_registration && self.is_installed(&app.id) && offers);
     }
 
     fn is_installed(&self, id: &str) -> bool {
         self.recorded.borrow().get(id).is_some_and(|entry| self.root.join(&entry.exe).is_file())
     }
 
-    /// Switches formats on or off. An installed app gives them up in Windows at once, another one when it is installed.
-    fn switch_formats(&self, change: impl Fn(usize, bool) -> bool) {
-        let Some(window) = self.ui.upgrade() else { return };
+    /// The formats of a list come out to be chosen; nothing changes until they are accepted.
+    fn open_formats(&self, list: FormatList) {
+        let Some(app) = self.ui.upgrade().and_then(|window| self.find(&window.get_selected().id)) else { return };
+        let (formats, choice) = self.formats_of(&app);
+        let (all, off) = match list {
+            FormatList::DefaultApp => (formats.offered, choice.default_off),
+            FormatList::OpenWith => (formats.all, choice.open_off),
+        };
+        self.formats.set_vec(all.into_iter().map(|name| Format { on: !off.contains(&name), name: name.into() }).collect::<Vec<_>>());
+    }
+
+    fn mark_formats(&self, change: impl Fn(usize, bool) -> bool) {
         for (index, format) in self.formats.iter().enumerate() {
             let on = change(index, format.on);
             if on != format.on {
                 self.formats.set_row_data(index, Format { on, ..format });
             }
         }
-        self.formats_changed(&window);
-        let id = window.get_selected().id;
+    }
+
+    fn accept_formats(&self, list: FormatList) {
         let off: Vec<String> = self.formats.iter().filter(|format| !format.on).map(|format| format.name.to_string()).collect();
-        if !self.is_installed(&id) {
-            self.formats_off.borrow_mut().insert(id.to_string(), off);
-            return;
+        let on = off.len() < self.formats.row_count();
+        self.choose_formats(list, on, Some(if on { off } else { Vec::new() }));
+    }
+
+    /// Switches a list on or off, or takes what was chosen in it. For an installed app Windows learns of it at once, for
+    /// another one when it is installed.
+    fn choose_formats(&self, list: FormatList, on: bool, off: Option<Vec<String>>) {
+        let Some(window) = self.ui.upgrade() else { return };
+        let Some(app) = self.find(&window.get_selected().id) else { return };
+        let (formats, mut choice) = self.formats_of(&app);
+        let (state, kept) = match list {
+            FormatList::DefaultApp => (&mut choice.default_on, &mut choice.default_off),
+            FormatList::OpenWith => (&mut choice.open_on, &mut choice.open_off),
+        };
+        *state = on;
+        if let Some(off) = off {
+            *kept = off;
         }
-        let saved = install::turn_off_formats(&self.root, &id, off).and_then(|()| {
-            *self.recorded.borrow_mut() = install::records(&self.root)?;
-            if !self.native_registration {
-                return Ok(());
-            }
-            let manifest = install::installed_manifest(&self.root, &id)?;
-            let records = self.recorded.borrow();
-            let entry = records.get(id.as_str()).ok_or_else(|| std::io::Error::other("Приложение не установлено"))?;
-            registration::register_at(&self.root, &self.root.join(&entry.exe), &manifest, &entry.version)
-        });
-        if let Err(error) = saved {
+        if !self.is_installed(&app.id) {
+            self.chosen.borrow_mut().insert(app.id.clone(), choice);
+        } else if let Err(error) = self.apply_formats(&app.id, list, &formats, &choice) {
             self.toast(format!("Не удалось изменить форматы: {error}"), true);
         }
+        self.show_formats(&window, &app);
+    }
+
+    fn apply_formats(&self, id: &str, list: FormatList, formats: &FormatsOf, choice: &FormatsChoice) -> std::io::Result<()> {
+        let (mut off, open_off) = choice.turned_off(formats);
+        if list == FormatList::OpenWith {
+            // What the app offers itself for stays as it was.
+            let records = self.recorded.borrow();
+            let before = records.get(id).map(|entry| &entry.formats_off[..]).unwrap_or_default();
+            off.retain(|ext| !formats.offered.contains(ext));
+            off.extend(before.iter().filter(|ext| formats.offered.contains(ext)).cloned());
+        }
+        install::turn_off_formats(&self.root, id, off, open_off)?;
+        *self.recorded.borrow_mut() = install::records(&self.root)?;
+        if !self.native_registration {
+            return Ok(());
+        }
+        let manifest = install::installed_manifest(&self.root, id)?;
+        {
+            let records = self.recorded.borrow();
+            let entry = records.get(id).ok_or_else(|| std::io::Error::other("Приложение не установлено"))?;
+            registration::register_at(&self.root, &self.root.join(&entry.exe), &manifest, &entry.version)?;
+        }
+        if list == FormatList::DefaultApp {
+            let taken = choice.default_for(formats);
+            let given: Vec<String> = formats.offered.iter().filter(|ext| !taken.contains(ext)).cloned().collect();
+            registration::give_back(&manifest, &given)?;
+            let left = registration::make_default(&manifest, &taken)?;
+            if !left.is_empty() {
+                self.toast(not_taken(&left), true);
+            }
+        }
+        Ok(())
     }
 
     /// The main button of an app. Before the first install it tells which files the app will offer to open.
@@ -297,6 +422,7 @@ impl Launcher {
         let Some(app) = self.find(id) else { return };
         if !self.is_installed(id) && app.file_types.iter().any(|group| !group.extensions.is_empty()) {
             self.show(&window, &app);
+            window.set_formats_picking(false);
             window.set_install_ask(true);
         } else {
             self.action(id, false);
@@ -442,7 +568,8 @@ impl Launcher {
         let root = self.root.clone();
         let (native_registration, current) = (self.native_registration, self.current_exe.clone());
         let name = app.name.clone();
-        let formats_off = self.formats_off.borrow_mut().remove(id);
+        // An update leaves the formats as they are.
+        let choice = (!remove && !self.is_installed(id)).then(|| self.chosen.borrow_mut().remove(id).unwrap_or_default());
         window.set_working_id(id.into());
         let (send, receive) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -468,18 +595,25 @@ impl Launcher {
                 }
                 let catalog = catalog.ok_or_else(|| std::io::Error::other("Каталог недоступен"))?;
                 install::apply(&root, base.as_deref(), &catalog, &app)?;
-                if let Some(off) = formats_off {
-                    install::turn_off_formats(&root, &app.id, off)?;
+                let manifest = install::installed_manifest(&root, &app.id)?;
+                let formats = FormatsOf::new(&manifest.file_types);
+                if let Some(choice) = &choice {
+                    let (off, open_off) = choice.turned_off(&formats);
+                    install::turn_off_formats(&root, &app.id, off, open_off)?;
                 }
                 if !native_registration {
                     return Ok(None);
                 }
-                let error = install::place_service_copy(&root, &current, env!("CARGO_PKG_VERSION"))
-                    .and_then(|()| install::installed_manifest(&root, &app.id))
-                    .inspect(|manifest| silentium::install_self::warm_up(&root.join(&manifest.name).join(&manifest.exe), "--warm-up"))
-                    .and_then(|manifest| registration::register(&root, &manifest, &silentium::install_self::recorded_version(&app.package.version)))
-                    .err();
-                Ok(error)
+                let registered = install::place_service_copy(&root, &current, env!("CARGO_PKG_VERSION")).and_then(|()| {
+                    silentium::install_self::warm_up(&root.join(&manifest.name).join(&manifest.exe), "--warm-up");
+                    registration::register(&root, &manifest, &silentium::install_self::recorded_version(&app.package.version))?;
+                    registration::make_default(&manifest, &choice.map(|choice| choice.default_for(&formats)).unwrap_or_default())
+                });
+                Ok(match registered {
+                    Ok(left) if left.is_empty() => None,
+                    Ok(left) => Some(std::io::Error::other(not_taken(&left))),
+                    Err(error) => Some(std::io::Error::other(format!("Регистрация в Windows: {error}"))),
+                })
             })();
             let _ = send.send(result);
         });
@@ -500,7 +634,7 @@ impl Launcher {
             }
             let (text, long) = match result {
                 Ok(Some(error)) if remove => (format!("{name} удалено. Записи Windows: {error}"), true),
-                Ok(Some(error)) => (format!("{name} установлено. Регистрация в Windows: {error}"), true),
+                Ok(Some(error)) => (format!("{name} установлено. {error}"), true),
                 Ok(None) if remove => (format!("{name} удалено"), false),
                 Ok(None) => (format!("{name} готово к запуску"), false),
                 Err(error) => (format!("Не получилось: {error}"), true),
@@ -509,6 +643,11 @@ impl Launcher {
             launcher.refresh(&window);
         });
     }
+}
+
+/// Windows kept another program for some formats all the same.
+fn not_taken(formats: &[String]) -> String {
+    format!("Windows оставила прежнюю программу для: {}. Выбрать другую можно в меню ⋯ на странице приложения", formats.join(", "))
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -638,7 +777,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         catalog_period: Timer::default(),
         toast_timer: Timer::default(),
         formats: Rc::default(),
-        formats_off: RefCell::default(),
+        chosen: RefCell::default(),
         online: Cell::new(source.is_none() && uninstall.is_none()),
         native_registration,
         demo: Rc::default(),
@@ -732,9 +871,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     window.set_formats(ModelRc::from(launcher.formats.clone()));
     let owner = launcher.clone();
-    window.on_format_toggled(move |index| owner.switch_formats(|at, on| on != (at == index as usize)));
+    window.on_format_toggled(move |index| owner.mark_formats(|at, on| on != (at == index as usize)));
     let owner = launcher.clone();
-    window.on_formats_all(move |on| owner.switch_formats(|_, _| on));
+    window.on_formats_all(move |on| owner.mark_formats(|_, _| on));
+    let owner = launcher.clone();
+    window.on_formats_opened(move |list| owner.open_formats(list));
+    let owner = launcher.clone();
+    window.on_formats_accepted(move |list| owner.accept_formats(list));
+    let owner = launcher.clone();
+    window.on_formats_switched(move |list, on| owner.choose_formats(list, on, None));
     let owner = launcher.clone();
     window.on_uninstall(move || {
         if let Some(window) = owner.ui.upgrade() {

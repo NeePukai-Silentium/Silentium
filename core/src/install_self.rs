@@ -191,15 +191,14 @@ pub fn install(manifest: &Manifest, text: &str) -> io::Result<PathBuf> {
     }
     let version = recorded_version(&manifest.version);
     let mut installed = records(&root)?;
-    installed.insert(
-        manifest.id.clone(),
-        InstalledApp {
-            version: version.clone(),
-            exe: Path::new(&manifest.name).join(&manifest.exe),
-            provides: manifest.provides.clone(),
-            formats_off: installed.get(&manifest.id).map(|app| app.formats_off.clone()).unwrap_or_default(),
-        },
-    );
+    let app = InstalledApp {
+        version: version.clone(),
+        exe: Path::new(&manifest.name).join(&manifest.exe),
+        provides: manifest.provides.clone(),
+        ..Default::default()
+    };
+    let app = app.with_choice_of(installed.get(&manifest.id));
+    installed.insert(manifest.id.clone(), app);
     write_records(&root, &installed)?;
     registration::register(&root, manifest, &version)?;
     Ok(target)

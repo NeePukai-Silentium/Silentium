@@ -12,9 +12,21 @@ pub struct InstalledApp {
     pub exe: PathBuf,
     #[serde(default)]
     pub provides: Vec<String>,
-    /// The formats the user turned off for it («Изменить» in the launcher).
+    /// The formats the user turned off for it in the launcher: those it may be the default program for, and of the others
+    /// those it doesn't stand in «Открыть с помощью» of.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub formats_off: Vec<String>,
+    /// Of all its formats, those it doesn't stand in «Открыть с помощью» of.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_with_off: Vec<String>,
+}
+
+impl InstalledApp {
+    /// A new record of the app keeps what the user chose before.
+    pub fn with_choice_of(self, before: Option<&Self>) -> Self {
+        let Some(before) = before else { return self };
+        Self { formats_off: before.formats_off.clone(), open_with_off: before.open_with_off.clone(), ..self }
+    }
 }
 
 pub type InstalledApps = BTreeMap<String, InstalledApp>;
